@@ -357,32 +357,40 @@ change to another vhost, a reload (never a restart), and a before/after check of
 
 ```bash
 getent hosts aastar-logs.kpndomain.com
+systemctl is-active nginx
 nginx -T 2>/dev/null | grep -E '^\s*include'
 nginx -T 2>/dev/null | grep -nE 'server_name.*aastar-logs|default_server|listen\s+172\.28\.80\.50:80'
-ls /etc/nginx/conf.d/aastar-logs.conf 2>/dev/null
+ls -la /etc/nginx/sites-enabled/
 ```
 
 | Line | Must be | If not |
 |---|---|---|
 | `getent hosts` | `172.28.80.50  aastar-logs.kpndomain.com` | Wait for DNS (§2) |
-| `include` lines | One of them is `/etc/nginx/conf.d/*.conf` | Put the file in the folder the includes name instead (e.g. `sites-enabled/`) |
+| `is-active` | `active` | nginx is not a host service here: stop |
+| `include` lines | `/etc/nginx/conf.d/*.conf` **before** `/etc/nginx/sites-enabled/*` | Put the file in whichever folder is included last |
 | `server_name.*aastar-logs` | Nothing | The name is already used by another vhost: stop and ask its owner |
-| `default_server` | Lines from other vhosts are fine | — (this vhost never adds one) |
+| `default_server` | Only comment lines (`#…`), or lines from other vhosts | — (this vhost never adds one) |
 | `listen 172.28.80.50:80` | Nothing | Another vhost listens on the address itself: add `listen 172.28.80.50:80;` under `listen 80;` in the new file, or nginx never chooses it |
-| `ls …aastar-logs.conf` | `No such file` | An earlier attempt: compare it before replacing |
+| `sites-enabled/` | No file sorts after `zz-aastar-logs.conf`, and none is already called that | Name the file so it sorts last; compare an earlier attempt before replacing |
+
+**Why `sites-enabled/zz-aastar-logs.conf`.** When no vhost declares `default_server` (on this host only comments
+mention it), nginx answers the bare IP address and every unknown name with the **first** server it loaded on that
+port. `conf.d/` is included before `sites-enabled/`, so a file in `conf.d/` could become that first server and take
+over requests meant for another app. Loaded last, it can never be.
 
 **2. Record how every site answers now, back up, add the vhost, reload:**
 
 ```bash
 bash /opt/astar-erp/src/deploy/production/nginx/vhost-check.sh before
 tar czf /root/nginx-backup-$(date +%Y%m%d-%H%M).tgz -C /etc nginx
-cp /opt/astar-erp/src/deploy/production/nginx/host-vhost-aastar-logs.conf /etc/nginx/conf.d/aastar-logs.conf
+cp /opt/astar-erp/src/deploy/production/nginx/host-vhost-aastar-logs.conf /etc/nginx/sites-enabled/zz-aastar-logs.conf
 nginx -t && systemctl reload nginx
 ```
 
-`nginx -t` must say `syntax is ok` and `test is successful`, **with no** `conflicting server name` warning. If it
-fails, nothing was reloaded and every site still runs the old configuration: `rm /etc/nginx/conf.d/aastar-logs.conf`
-and read the error.
+`vhost-check.sh` records, for every named site plus the bare IP `(by-ip)` and an unknown name `(unknown-host)`,
+the status code, redirect target and page title. `nginx -t` must say `syntax is ok` and `test is successful`,
+**with no** `conflicting server name` warning. If it fails, nothing was reloaded and every site still runs the old
+configuration: `rm /etc/nginx/sites-enabled/zz-aastar-logs.conf` and read the error.
 
 **3. Check the new name and every other site:**
 
@@ -392,8 +400,9 @@ curl -s --resolve aastar-logs.kpndomain.com:80:172.28.80.50 http://aastar-logs.k
 bash /opt/astar-erp/src/deploy/production/nginx/vhost-check.sh after
 ```
 
-Expected: `200`, `{"status":"ok"}`, and `OK - every site answers exactly as before`. **Undo** (any time, all other
-sites keep working): `rm /etc/nginx/conf.d/aastar-logs.conf && nginx -t && systemctl reload nginx`.
+Expected: `200`, `{"status":"ok"}`, and `OK - every site, the bare IP and unknown names answer exactly as before`.
+**Undo** (any time, all other sites keep working):
+`rm /etc/nginx/sites-enabled/zz-aastar-logs.conf && nginx -t && systemctl reload nginx`.
 
 **4. Point the app at the domain — PuTTY on 172.28.80.51 (BE)** — `nano /opt/astar-erp/production.env`:
 
@@ -544,6 +553,6 @@ Everything in [DEPLOYMENT-STAGING.md](DEPLOYMENT-STAGING.md) §13 applies, with 
 | *"DWS Hub is not reachable right now"* | The container cannot reach `dwshub.kpndomain.com` via 172.28.80.50:443 (`HUB_HOST_IP` in `be.compose.yml`, firewall). |
 | Every user shows the same address in the audit log | The vhost's `X-Forwarded-For` or the container's trusted range (§8); the FE `.env` subnet must match the running network. |
 | Spreadsheet values change back, or odd match IDs appear | Another copy of the app syncs the same spreadsheets: stop it (§2). Only one instance may sync them. |
-| `nginx -t` fails after copying the vhost | Remove `/etc/nginx/conf.d/aastar-logs.conf` and reload — the other sites keep working; fix and retry. |
+| `nginx -t` fails after copying the vhost | Remove `/etc/nginx/sites-enabled/zz-aastar-logs.conf` and reload — the other sites keep working; fix and retry. |
 
 Logs: `docker logs -f astar-erp-backend` (BE), `docker logs -f astar-erp-frontend` (FE).
