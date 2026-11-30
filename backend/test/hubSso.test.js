@@ -96,14 +96,14 @@ test('DWS Hub OIDC sign-in: PKCE, JWKS verification, approval gate and identity 
   process.env.DWS_HUB_ALLOWED_EMAIL_DOMAINS = 'kpn-corp.com,energi-up.com';
 
   const express = require('express');
-  const { initDb, getDb } = require('../db/database');
+  const { getAppDb, initDb, getDb } = require('../db/database');
   const authRoutes = require('../routes/auth');
   const { SESSION_COOKIE_NAME } = require('../services/sessionCookie');
   const { LAUNCH_RESTART_COOKIE_NAME, TRANSACTION_COOKIE_NAME, safeNextPath } = require('../services/hubSso');
   const { stopUserActivity } = require('../services/userActivity');
   const { getLoginSecurityStore } = require('../services/loginSecurity');
 
-  initDb();
+  await initDb();
   const db = getDb();
   const app = express();
   app.use(express.json());
@@ -114,7 +114,7 @@ test('DWS Hub OIDC sign-in: PKCE, JWKS verification, approval gate and identity 
 
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    stopUserActivity();
+    await stopUserActivity();
     getLoginSecurityStore().close?.();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true });

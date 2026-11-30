@@ -27,7 +27,7 @@ test('password authentication never issues a session and the fourth attempt is d
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
     getLoginSecurityStore().close();
-    stopUserActivity();
+    await stopUserActivity();
     fs.rmSync(directory, { recursive: true, force: true });
   });
 

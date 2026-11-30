@@ -17,9 +17,9 @@ function localDevLoginEmail(env = process.env) {
   return email;
 }
 
-function findLocalDevUser(db, email) {
+async function findLocalDevUser(x, email) {
   if (!email) return null;
-  return db.prepare('SELECT * FROM users WHERE LOWER(TRIM(email)) = ?').get(email) || null;
+  return (await x.get('SELECT * FROM users WHERE LOWER(TRIM(email)) = ?', [email])) || null;
 }
 
 module.exports = { findLocalDevUser, localDevLoginEmail };

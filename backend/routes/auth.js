@@ -3,7 +3,8 @@ const crypto = require('node:crypto');
 const { isIP } = require('node:net');
 const jwt = require('jsonwebtoken');
 const { OAuth2Client } = require('google-auth-library');
-const { getDb } = require('../db/database');
+const { getAppDb } = require('../db/database');
+const { asyncRoute } = require('../middleware/asyncRoute');
 const { requireAuth, requireMatthew } = require('../middleware/auth');
 const { jwtSecret, jwtExpiry } = require('../config/config');
 const { preloadDashboards } = require('../services/dashboardPreload');
@@ -56,6 +57,12 @@ const LOCAL_DEV_LOGIN_EMAIL = localDevLoginEmail();
 if (LOCAL_DEV_LOGIN_EMAIL) console.warn(`Local dev sign-in is ENABLED for ${LOCAL_DEV_LOGIN_EMAIL}. Never use this outside a local stack.`);
 let manualActivityReportInFlight = false;
 
+// A successful sign-in resets the address's failure counter; a failed write only logs.
+function resetFailures(req) {
+  getLoginSecurityStore().recordSuccess(requestIp(req))
+    .catch(error => console.error('Login security reset failed:', error.message));
+}
+
 function safeString(value, maxLength) {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLength);
@@ -105,7 +112,7 @@ function startSession(user, req, res, authMethod, remember = false) {
   });
   const tokenClaims = jwt.decode(token);
   setSessionCookie(res, token, maxAgeSeconds || undefined);
-  getLoginSecurityStore().recordSuccess(requestIp(req));
+  resetFailures(req);
   recordAuthenticationEvent(req, {
     userId: user.id,
     username: user.username,
@@ -126,7 +133,7 @@ function startSession(user, req, res, authMethod, remember = false) {
   return { user: visibleUser, csrfToken, tokenUser };
 }
 
-function recordRejectedLogin(req, {
+async function recordRejectedLogin(req, {
   username = '',
   email = '',
   authMethod,
@@ -136,7 +143,7 @@ function recordRejectedLogin(req, {
   ...credentialAudit
 }) {
   recordFailedLogin(req, username || email);
-  const status = getLoginSecurityStore().recordFailure(requestIp(req), username || email, reason);
+  const status = await getLoginSecurityStore().recordFailure(requestIp(req), username || email, reason);
   recordAuthenticationEvent(req, {
     username,
     email,
@@ -149,8 +156,8 @@ function recordRejectedLogin(req, {
   return status;
 }
 
-router.get('/access-status', (req, res) => {
-  const status = getLoginSecurityStore().status(requestIp(req));
+router.get('/access-status', asyncRoute(async (req, res) => {
+  const status = await getLoginSecurityStore().status(requestIp(req));
   if (status.isBlocked) {
     clearSessionCookie(res);
     if (!showRealLogin(req)) return sendLoginDenied(req, res);
@@ -166,29 +173,29 @@ router.get('/access-status', (req, res) => {
     },
     devLogin: LOCAL_DEV_LOGIN_EMAIL ? { enabled: true, email: LOCAL_DEV_LOGIN_EMAIL } : { enabled: false },
   });
-});
+}));
 
 // Local stacks only (see services/localDevLogin.js): signs in the one seeded account.
-router.post('/dev-login', (req, res) => {
+router.post('/dev-login', asyncRoute(async (req, res) => {
   if (!LOCAL_DEV_LOGIN_EMAIL) return res.status(404).json({ error: 'Not found' });
-  const user = findLocalDevUser(getDb(), LOCAL_DEV_LOGIN_EMAIL);
+  const user = await findLocalDevUser(getAppDb(), LOCAL_DEV_LOGIN_EMAIL);
   if (!user || user.is_approved !== 1) {
     return res.status(403).json({
       code: 'ACCOUNT_PENDING',
       error: `No approved account for ${LOCAL_DEV_LOGIN_EMAIL}. Run: npm run seed:admin -- ${LOCAL_DEV_LOGIN_EMAIL}`,
     });
   }
-  issueSession(user, req, res, 'local-dev', false);
-});
+  return issueSession(user, req, res, 'local-dev', false);
+}));
 
 // Used by Nginx auth_request before it serves an ERP document route. The
 // response intentionally contains no security details.
-router.get('/gate', (req, res) => {
-  if (getLoginSecurityStore().status(requestIp(req)).isBlocked && !showRealLogin(req)) {
+router.get('/gate', asyncRoute(async (req, res) => {
+  if ((await getLoginSecurityStore().status(requestIp(req))).isBlocked && !showRealLogin(req)) {
     return res.status(403).end();
   }
   return res.status(204).end();
-});
+}));
 
 router.post('/page-visit', (req, res) => {
   const page = safeString(req.body?.page, 30);
@@ -201,12 +208,12 @@ router.post('/page-visit', (req, res) => {
   return res.status(204).end();
 });
 
-router.post('/login', (req, res) => {
+router.post('/login', asyncRoute(async (req, res) => {
   const security = getLoginSecurityStore();
   const username = safeString(req.body?.username, 120);
   const password = safeSecret(req.body?.password, 256);
   const credentialAudit = credentialAuditMetadata(password);
-  if (security.status(requestIp(req)).isBlocked) {
+  if ((await security.status(requestIp(req))).isBlocked) {
     recordAuthenticationEvent(req, {
       username,
       authMethod: 'password',
@@ -217,7 +224,7 @@ router.post('/login', (req, res) => {
     });
     return sendLoginDenied(req, res);
   }
-  const status = recordRejectedLogin(req, {
+  const status = await recordRejectedLogin(req, {
     username,
     authMethod: 'password',
     reason: 'password-login-disabled',
@@ -226,13 +233,13 @@ router.post('/login', (req, res) => {
   });
   if (status.isBlocked) return sendLoginDenied(req, res);
   return res.status(401).json({ error: 'Invalid credentials' });
-});
+}));
 
-router.post('/google', async (req, res) => {
+router.post('/google', asyncRoute(async (req, res) => {
   const security = getLoginSecurityStore();
   const credential = safeString(req.body?.credential, 8192);
   const remember = req.body?.remember === true;
-  if (security.status(requestIp(req)).isBlocked) {
+  if ((await security.status(requestIp(req))).isBlocked) {
     recordAuthenticationEvent(req, {
       username: 'Google sign-in',
       authMethod: 'google',
@@ -253,7 +260,7 @@ router.post('/google', async (req, res) => {
     return res.status(503).json({ error: 'Google sign-in is not configured' });
   }
   if (!credential) {
-    const status = recordRejectedLogin(req, {
+    const status = await recordRejectedLogin(req, {
       username: 'Google sign-in',
       authMethod: 'google',
       reason: 'malformed-google-login',
@@ -268,7 +275,7 @@ router.post('/google', async (req, res) => {
     const ticket = await googleClient.verifyIdToken({ idToken: credential, audience: GOOGLE_CLIENT_ID });
     payload = ticket.getPayload();
   } catch {
-    const status = recordRejectedLogin(req, {
+    const status = await recordRejectedLogin(req, {
       username: 'Google sign-in',
       authMethod: 'google',
       reason: 'invalid-google-token',
@@ -281,7 +288,7 @@ router.post('/google', async (req, res) => {
   const email = safeString(payload?.email, 254).toLowerCase();
   const subject = safeString(payload?.sub, 255);
   if (!isAllowedGoogleIdentity(payload, GOOGLE_ALLOWED_DOMAIN)) {
-    recordRejectedLogin(req, {
+    await recordRejectedLogin(req, {
       username: 'Google sign-in',
       email,
       authMethod: 'google',
@@ -295,10 +302,9 @@ router.post('/google', async (req, res) => {
     });
   }
 
-  const db = getDb();
-  const provisioned = provisionGoogleUser(db, { email, subject });
+  const provisioned = await provisionGoogleUser(getAppDb(), { email, subject });
   if (provisioned.conflict) {
-    getLoginSecurityStore().recordSuccess(requestIp(req));
+    resetFailures(req);
     recordAuthenticationEvent(req, {
       username: email,
       email,
@@ -315,7 +321,7 @@ router.post('/google', async (req, res) => {
 
   const user = provisioned.user;
   if (user.is_approved !== 1) {
-    getLoginSecurityStore().recordSuccess(requestIp(req));
+    resetFailures(req);
     recordAuthenticationEvent(req, {
       userId: user.id,
       username: user.username,
@@ -332,8 +338,8 @@ router.post('/google', async (req, res) => {
     });
   }
 
-  issueSession(user, req, res, 'google', remember);
-});
+  return issueSession(user, req, res, 'google', remember);
+}));
 
 // DWS Hub SSO. These are top-level browser navigations, so every outcome is a
 // redirect: to the Hub, to the requested ERP page, or back to /login?sso_error=…
@@ -357,10 +363,10 @@ function recordHubEvent(req, fields) {
   });
 }
 
-router.get('/sso/login', async (req, res) => {
+router.get('/sso/login', asyncRoute(async (req, res) => {
   const hubSso = getHubSsoClient();
   if (!hubSso.config.enabled) return redirectToLoginWithError(res, 'sso_disabled');
-  if (getLoginSecurityStore().status(requestIp(req)).isBlocked) {
+  if ((await getLoginSecurityStore().status(requestIp(req))).isBlocked) {
     recordHubEvent(req, { result: 'blocked', reason: 'ip-blocked', credentialSupplied: false });
     return redirectBlockedSso(req, res);
   }
@@ -374,12 +380,12 @@ router.get('/sso/login', async (req, res) => {
     clearTransaction(res);
     return redirectToLoginWithError(res, 'hub_unavailable');
   }
-});
+}));
 
-router.get('/sso/callback', async (req, res) => {
+router.get('/sso/callback', asyncRoute(async (req, res) => {
   const hubSso = getHubSsoClient();
   if (!hubSso.config.enabled) return redirectToLoginWithError(res, 'sso_disabled');
-  if (getLoginSecurityStore().status(requestIp(req)).isBlocked) {
+  if ((await getLoginSecurityStore().status(requestIp(req))).isBlocked) {
     recordHubEvent(req, { result: 'blocked', reason: 'ip-blocked' });
     return redirectBlockedSso(req, res);
   }
@@ -432,7 +438,7 @@ router.get('/sso/callback', async (req, res) => {
 
   let provisioned;
   try {
-    provisioned = provisionHubUser(getDb(), { subject, email });
+    provisioned = await provisionHubUser(getAppDb(), { subject, email });
   } catch (error) {
     console.error('DWS Hub account provisioning failed:', error.message);
     recordHubEvent(req, { email, result: 'failure', reason: 'hub-provisioning-error' });
@@ -444,7 +450,7 @@ router.get('/sso/callback', async (req, res) => {
   }
 
   const user = provisioned.user;
-  getLoginSecurityStore().recordSuccess(requestIp(req));
+  resetFailures(req);
   if (user.is_approved !== 1) {
     recordHubEvent(req, {
       userId: user.id,
@@ -458,8 +464,8 @@ router.get('/sso/callback', async (req, res) => {
   const session = startSession(user, req, res, 'dws-hub', HUB_SESSION_REMEMBER);
   res.redirect(302, transaction.next);
   recordLoginSuccess(session.tokenUser, req);
-  preloadDashboards('login');
-});
+  return preloadDashboards('login');
+}));
 
 router.get('/me', requireAuth, (req, res) => {
   if (req.sessionTransport === 'cookie') {
@@ -493,42 +499,42 @@ router.post('/logout', requireAuth, (req, res) => {
   res.status(204).end();
 });
 
-router.get('/security/blocked-ips', requireAuth, requireMatthew, (req, res) => {
-  res.json(getLoginSecurityStore().listBlocked());
-});
+router.get('/security/blocked-ips', requireAuth, requireMatthew, asyncRoute(async (req, res) => {
+  res.json(await getLoginSecurityStore().listBlocked());
+}));
 
-router.get('/security/ip-rules', requireAuth, requireMatthew, (req, res) => {
+router.get('/security/ip-rules', requireAuth, requireMatthew, asyncRoute(async (req, res) => {
   const security = getLoginSecurityStore();
   res.json({
     current_ip: requestIp(req),
-    blocked: security.listBlocked(),
-    allowlisted: security.listAllowlisted(),
+    blocked: await security.listBlocked(),
+    allowlisted: await security.listAllowlisted(),
   });
-});
+}));
 
-router.post('/security/allowlist', requireAuth, requireMatthew, (req, res) => {
+router.post('/security/allowlist', requireAuth, requireMatthew, asyncRoute(async (req, res) => {
   const ipAddress = normalizeIp(safeString(req.body?.ip_address, 80));
   const label = safeString(req.body?.label, 120);
   if (!isIP(ipAddress)) return res.status(400).json({ error: 'A valid IPv4 or IPv6 address is required' });
-  const entry = getLoginSecurityStore().allowlist(ipAddress, label, req.user.username);
-  res.json({ message: 'IP address whitelisted', entry });
-});
+  const entry = await getLoginSecurityStore().allowlist(ipAddress, label, req.user.username);
+  return res.json({ message: 'IP address whitelisted', entry });
+}));
 
-router.post('/security/allowlist/remove', requireAuth, requireMatthew, (req, res) => {
+router.post('/security/allowlist/remove', requireAuth, requireMatthew, asyncRoute(async (req, res) => {
   const ipAddress = normalizeIp(safeString(req.body?.ip_address, 80));
   if (!isIP(ipAddress)) return res.status(400).json({ error: 'A valid IPv4 or IPv6 address is required' });
-  const removed = getLoginSecurityStore().removeAllowlist(ipAddress);
+  const removed = await getLoginSecurityStore().removeAllowlist(ipAddress);
   if (!removed) return res.status(404).json({ error: 'Whitelisted IP address not found' });
-  res.json({ message: 'IP address removed from whitelist' });
-});
+  return res.json({ message: 'IP address removed from whitelist' });
+}));
 
-router.post('/security/unlock', requireAuth, requireMatthew, (req, res) => {
+router.post('/security/unlock', requireAuth, requireMatthew, asyncRoute(async (req, res) => {
   const ipAddress = safeString(req.body?.ip_address, 80);
   if (!ipAddress) return res.status(400).json({ error: 'IP address required' });
-  const unlocked = getLoginSecurityStore().unlock(ipAddress, req.user.username);
+  const unlocked = await getLoginSecurityStore().unlock(ipAddress, req.user.username);
   if (!unlocked) return res.status(404).json({ error: 'Blocked IP not found' });
-  res.json({ message: 'IP address unlocked' });
-});
+  return res.json({ message: 'IP address unlocked' });
+}));
 
 router.post('/activity-report', requireAuth, requireMatthew, async (req, res) => {
   if (manualActivityReportInFlight) {

@@ -2,7 +2,7 @@
 
 const jwt = require('jsonwebtoken');
 const { jwtSecret } = require('../config/config');
-const { getDb } = require('../db/database');
+const { getAppDb } = require('../db/database');
 
 function parseJsonList(value) {
   try {
@@ -13,13 +13,18 @@ function parseJsonList(value) {
   }
 }
 
-function verifySessionToken(token) {
+async function verifySessionToken(token) {
   const claims = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
-  const user = getDb().prepare(`
-    SELECT id, username, email, hub_sub, is_admin, is_approved, permissions, tab_permissions, auth_version
-    FROM users
-    WHERE id = ?
-  `).get(claims.id);
+  let user;
+  try {
+    user = await getAppDb().get(`
+      SELECT id, username, email, hub_sub, is_admin, is_approved, permissions, tab_permissions, auth_version
+      FROM users
+      WHERE id = ?
+    `, [claims.id]);
+  } catch (cause) {
+    throw Object.assign(new Error('The account store did not answer'), { code: 'SESSION_STORE_UNAVAILABLE', cause });
+  }
   if (!user || Number(claims.auth_version) !== Number(user.auth_version)) {
     const error = new Error('Session is no longer valid');
     error.code = 'SESSION_REVOKED';

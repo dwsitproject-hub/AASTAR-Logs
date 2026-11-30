@@ -14,7 +14,7 @@ test('HttpOnly cookie sessions require CSRF for writes and keep bearer migration
 
   const express = require('express');
   const jwt = require('jsonwebtoken');
-  const { initDb, getDb } = require('../db/database');
+  const { getAppDb, initDb, getDb } = require('../db/database');
   const { jwtSecret } = require('../config/config');
   const { requireAuth } = require('../middleware/auth');
   const {
@@ -25,7 +25,7 @@ test('HttpOnly cookie sessions require CSRF for writes and keep bearer migration
   } = require('../services/sessionCookie');
   const { stopUserActivity } = require('../services/userActivity');
 
-  initDb();
+  await initDb();
   const db = getDb();
   const userId = Number(db.prepare(`
     INSERT INTO users (
@@ -62,7 +62,7 @@ test('HttpOnly cookie sessions require CSRF for writes and keep bearer migration
 
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    stopUserActivity();
+    await stopUserActivity();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true });
   });

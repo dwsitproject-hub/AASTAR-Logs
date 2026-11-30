@@ -16,7 +16,7 @@ test('the server page list matches the sidebar (frontend/src/navConfig.js)', () 
   assert.deepEqual(sidebarDepartments, DEPARTMENTS.map(department => department.dept));
 });
 
-test('existing access becomes roles once: admins get Administrator, equal access shares a role', t => {
+test('existing access becomes roles once: admins get Administrator, equal access shares a role', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-roles-migration-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const databasePath = path.join(directory, 'erp.db');
@@ -38,9 +38,13 @@ test('existing access becomes roles once: admins get Administrator, equal access
       ('New', 'new@kpn-corp.com', 0, '[]', '[]');
     UPDATE users SET is_approved = 0 WHERE username = 'New';
   `);
-  const { initRoles, listRoles } = require('../services/roles');
-  initRoles(db, { recoveryEmail: 'boss@kpn-corp.com' });
-  initRoles(db, { recoveryEmail: 'boss@kpn-corp.com' });
+  const { ensureAdministratorRole, initRolesSqlite, listRoles } = require('../services/roles');
+  const { SqliteExecutor } = require('../db/sql');
+  const x = new SqliteExecutor(db);
+  for (let start = 0; start < 2; start += 1) {
+    initRolesSqlite(db);
+    await ensureAdministratorRole(x, { recoveryEmail: 'boss@kpn-corp.com' });
+  }
 
   const user = name => db.prepare('SELECT u.*, r.name AS role_name FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE username = ?').get(name);
   assert.equal(user('Boss').role_name, 'Administrator');
@@ -52,11 +56,11 @@ test('existing access becomes roles once: admins get Administrator, equal access
   // Five departments do not fit 60 characters even without page counts.
   assert.equal(user('Dan').role_name, 'Custom access', 'too long a description becomes a generic name, never cut mid-word');
   assert.equal(user('New').role_id, null, 'users without access stay without a role');
-  assert.equal(listRoles(db).length, 4, 'the migration runs once');
+  assert.equal((await listRoles(x)).length, 4, 'the migration runs once');
   db.close();
 });
 
-test('roles are validated, the Administrator role is locked, and edits reach every member', t => {
+test('roles are validated, the Administrator role is locked, and edits reach every member', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-roles-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = new Database(path.join(directory, 'erp.db'));
@@ -66,30 +70,33 @@ test('roles are validated, the Administrator role is locked, and edits reach eve
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE app_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
   `);
-  const { administratorRoleId, createRole, deleteRole, listRoles, updateRole } = require('../services/roles');
-  require('../services/roles').initRoles(db);
+  const { administratorRoleId, createRole, deleteRole, initRolesSqlite, listRoles, updateRole } = require('../services/roles');
+  const { SqliteExecutor } = require('../db/sql');
+  const x = new SqliteExecutor(db);
+  initRolesSqlite(db);
 
-  const status = fn => { try { fn(); return 'ok'; } catch (error) { return error.statusCode; } };
-  assert.equal(status(() => createRole(db, { name: '', tab_permissions: ['/logistics/vessel-status'] }, 'a')), 400);
-  assert.equal(status(() => createRole(db, { name: 'Empty', tab_permissions: [] }, 'a')), 400);
-  assert.equal(status(() => createRole(db, { name: 'Sneaky', permissions: ['admin'] }, 'a')), 400);
-  assert.equal(status(() => createRole(db, { name: 'Unknown', tab_permissions: ['/nowhere/page'] }, 'a')), 400);
-  assert.equal(status(() => createRole(db, { name: 'administrator', permissions: ['finance'] }, 'a')), 409);
+  const status = async fn => { try { await fn(); return 'ok'; } catch (error) { return error.statusCode; } };
+  assert.equal(await status(() => createRole(x, { name: '', tab_permissions: ['/logistics/vessel-status'] }, 'a')), 400);
+  assert.equal(await status(() => createRole(x, { name: 'Empty', tab_permissions: [] }, 'a')), 400);
+  assert.equal(await status(() => createRole(x, { name: 'Sneaky', permissions: ['admin'] }, 'a')), 400);
+  assert.equal(await status(() => createRole(x, { name: 'Unknown', tab_permissions: ['/nowhere/page'] }, 'a')), 400);
+  assert.equal(await status(() => createRole(x, { name: 'administrator', permissions: ['finance'] }, 'a')), 409);
 
-  const role = createRole(db, { name: 'Logistics desk', description: 'Daily ops', tab_permissions: ['/logistics/vessel-status'] }, 'admin@x');
+  const role = await createRole(x, { name: 'Logistics desk', description: 'Daily ops', tab_permissions: ['/logistics/vessel-status'] }, 'admin@x');
   assert.equal(role.updated_by, 'admin@x');
   db.prepare("INSERT INTO users (username, role_id, tab_permissions) VALUES ('Member', ?, '[\"/logistics/vessel-status\"]')").run(role.id);
 
-  const edited = updateRole(db, role.id, { name: 'Logistics desk', tab_permissions: ['/logistics/vessel-update', '/logistics/vessel-status'] }, 'admin@x');
+  const edited = await updateRole(x, role.id, { name: 'Logistics desk', tab_permissions: ['/logistics/vessel-update', '/logistics/vessel-status'] }, 'admin@x');
   assert.deepEqual(edited.tab_permissions, ['/logistics/vessel-status', '/logistics/vessel-update'], 'kept in sidebar order');
   assert.equal(edited.user_count, 1);
   assert.deepEqual(JSON.parse(db.prepare("SELECT tab_permissions FROM users WHERE username = 'Member'").get().tab_permissions), edited.tab_permissions);
 
-  assert.equal(status(() => updateRole(db, administratorRoleId(db), { name: 'Admins', permissions: ['finance'] }, 'a')), 403);
-  assert.equal(status(() => deleteRole(db, administratorRoleId(db))), 403);
-  assert.equal(status(() => deleteRole(db, role.id)), 409, 'a role with members cannot be deleted');
+  const adminRoleId = await administratorRoleId(x);
+  assert.equal(await status(() => updateRole(x, adminRoleId, { name: 'Admins', permissions: ['finance'] }, 'a')), 403);
+  assert.equal(await status(() => deleteRole(x, adminRoleId)), 403);
+  assert.equal(await status(() => deleteRole(x, role.id)), 409, 'a role with members cannot be deleted');
   db.prepare("DELETE FROM users WHERE username = 'Member'").run();
-  assert.equal(status(() => deleteRole(db, role.id)), 'ok');
-  assert.deepEqual(listRoles(db).map(item => item.name), ['Administrator']);
+  assert.equal(await status(() => deleteRole(x, role.id)), 'ok');
+  assert.deepEqual((await listRoles(x)).map(item => item.name), ['Administrator']);
   db.close();
 });

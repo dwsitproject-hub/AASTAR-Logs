@@ -13,13 +13,13 @@ test('page authorization does not treat one department tab as every tab', async 
 
   const express = require('express');
   const jwt = require('jsonwebtoken');
-  const { initDb, getDb } = require('../db/database');
+  const { getAppDb, initDb, getDb } = require('../db/database');
   const { jwtSecret } = require('../config/config');
   const { hasPageAccess } = require('../middleware/auth');
   const sheetsRoutes = require('../routes/sheets');
   const { stopUserActivity } = require('../services/userActivity');
 
-  initDb();
+  await initDb();
   const db = getDb();
   const result = db.prepare(`
     INSERT INTO users (
@@ -46,7 +46,7 @@ test('page authorization does not treat one department tab as every tab', async 
 
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    stopUserActivity();
+    await stopUserActivity();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true });
   });

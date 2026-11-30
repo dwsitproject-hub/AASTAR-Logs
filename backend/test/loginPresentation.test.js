@@ -37,7 +37,7 @@ test('regional login presentation does not bypass authentication or IP security'
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
     store.close();
-    stopUserActivity();
+    await stopUserActivity();
     fs.rmSync(directory, { recursive: true, force: true });
   });
   const request = (ip, route, body) => fetch(`http://127.0.0.1:${server.address().port}/api/auth/${route}`, {
@@ -75,9 +75,9 @@ test('regional login presentation does not bypass authentication or IP security'
 
   await t.test('blocked Taiwan and Indonesian IPs see login but remain locked out of sign-in', async () => {
     for (const ip of ['203.0.113.11', '203.0.113.12', '203.0.113.13']) {
-      for (let i = 0; i < 4; i++) store.recordFailure(ip, 'synthetic', 'test');
-      assert.equal(store.status(ip).isBlocked, true);
-      assert.equal(store.status(ip).isAllowlisted, false);
+      for (let i = 0; i < 4; i++) await store.recordFailure(ip, 'synthetic', 'test');
+      assert.equal((await store.status(ip)).isBlocked, true);
+      assert.equal((await store.status(ip)).isAllowlisted, false);
       assert.equal((await request(ip, 'gate')).status, 204);
       const access = await (await request(ip, 'access-status')).json();
       assert.equal(access.decoy, false);
@@ -91,20 +91,20 @@ test('regional login presentation does not bypass authentication or IP security'
         assert.equal(body.redirect, undefined);
         assert.equal(response.headers.get('set-cookie'), null);
       }
-      assert.equal(store.status(ip).isBlocked, true);
+      assert.equal((await store.status(ip)).isBlocked, true);
     }
   });
 
   await t.test('other countries and unknown IPs retain dummy routing', async () => {
     for (const ip of ['203.0.113.14', '203.0.113.99']) {
-      for (let i = 0; i < 4; i++) store.recordFailure(ip, 'synthetic', 'test');
+      for (let i = 0; i < 4; i++) await store.recordFailure(ip, 'synthetic', 'test');
       assert.equal((await request(ip, 'gate')).status, 403);
       assert.equal((await (await request(ip, 'access-status')).json()).decoy, true);
       assert.equal((await (await request(ip, 'google', { credential: 'synthetic' })).json()).decoy, true);
     }
   });
 
-  await t.test('server gate exception is document-only and rate limiting still rejects requests', () => {
+  await t.test('server gate exception is document-only and rate limiting still rejects requests', async () => {
     const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
     const middleware = [];
     const sandbox = {
@@ -121,10 +121,10 @@ test('regional login presentation does not bypass authentication or IP security'
     const response = () => ({ statusCode: 200, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } });
     for (const ip of ['203.0.113.11', '203.0.113.12', '203.0.113.13']) {
       let next = false;
-      middleware[0]({ ip, path: '/api/auth/gate' }, response(), () => { next = true; });
+      await middleware[0]({ ip, path: '/api/auth/gate' }, response(), () => { next = true; });
       assert.equal(next, true);
       const api = response();
-      middleware[0]({ ip, path: '/api/users' }, api, () => assert.fail('Blocked API must not pass'));
+      await middleware[0]({ ip, path: '/api/users' }, api, () => assert.fail('Blocked API must not pass'));
       assert.equal(api.statusCode, 403);
       assert.equal(api.body.code, 'LOGIN_ACCESS_DENIED');
       const limited = response();
@@ -133,13 +133,13 @@ test('regional login presentation does not bypass authentication or IP security'
       assert.equal(limited.body.code, 'LOGIN_RATE_LIMITED');
     }
     const outside = response();
-    middleware[0]({ ip: '203.0.113.14', path: '/api/auth/gate' }, outside, () => assert.fail('Blocked outside-region gate'));
+    await middleware[0]({ ip: '203.0.113.14', path: '/api/auth/gate' }, outside, () => assert.fail('Blocked outside-region gate'));
     assert.equal(outside.statusCode, 403);
     assert.equal(outside.body.decoy, true);
     const oldLimit = response();
     sandbox.rateHandler('google')({ ip: '203.0.113.14', body: {} }, oldLimit);
     assert.equal(oldLimit.statusCode, 200);
     assert.equal(oldLimit.body.decoy, true);
-    assert.equal((source.match(/skip: req => securityStatusForRequest\(req\)\.isAllowlisted/g) || []).length, 3); // password, Google and DWS Hub sign-in limiters
+    assert.equal((source.match(/skip: allowlistedRequest,/g) || []).length, 3); // password, Google and DWS Hub sign-in limiters
   });
 });

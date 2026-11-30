@@ -9,6 +9,7 @@ const cookie = require('cookie');
 const jwt = require('jsonwebtoken');
 const { jwtSecret } = require('../config/config');
 const { SECURE_COOKIES } = require('./sessionCookie');
+const { isUniqueViolation } = require('../db/sql');
 
 const TRANSACTION_COOKIE_NAME = SECURE_COOKIES ? '__Host-erp_sso' : 'erp_sso';
 const TRANSACTION_MAX_AGE_SECONDS = 10 * 60;
@@ -258,35 +259,37 @@ function isAllowedHubEmail(email, allowedDomains) {
 
 // Links a Hub identity to an ERP user. `sub` is the canonical key; email is only
 // used once, to link an existing ERP account the first time it signs in via the Hub.
-function provisionHubUser(db, { subject, email }) {
-  let user = db.prepare('SELECT * FROM users WHERE hub_sub = ?').get(subject);
-  if (!user && email) user = db.prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE').get(email);
+// `x` is the app store (db/sql.js): SQLite or PostgreSQL.
+async function provisionHubUser(x, { subject, email }) {
+  let user = await x.get('SELECT * FROM users WHERE hub_sub = ?', [subject]);
+  if (!user && email) user = await x.get('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', [email]);
 
   if (!user) {
     if (!email) return { created: false, conflict: true, user: null };
-    let result;
+    let created;
     try {
-      result = db.prepare(`
+      created = await x.get(`
         INSERT INTO users (
-          username, email, hub_sub, password, is_admin, is_approved,
+          username, email, hub_sub, is_admin, is_approved,
           permissions, tab_permissions, auth_version
-        ) VALUES (?, ?, ?, NULL, 0, 0, '[]', '[]', 1)
-      `).run(email, email, subject);
+        ) VALUES (?, ?, ?, ?, ?, '[]', '[]', 1)
+        RETURNING id
+      `, [email, email, subject, 0, 0]);
     } catch (error) {
-      if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') return { created: false, conflict: true, user: null };
+      if (isUniqueViolation(error)) return { created: false, conflict: true, user: null };
       throw error;
     }
     return {
       created: true,
       conflict: false,
-      user: db.prepare('SELECT * FROM users WHERE id = ?').get(result.lastInsertRowid),
+      user: await x.get('SELECT * FROM users WHERE id = ?', [created.id]),
     };
   }
 
   if (user.hub_sub && user.hub_sub !== subject) return { created: false, conflict: true, user: null };
   if (!user.hub_sub) {
-    db.prepare('UPDATE users SET hub_sub = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(subject, user.id);
-    user = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+    await x.run('UPDATE users SET hub_sub = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [subject, user.id]);
+    user = await x.get('SELECT * FROM users WHERE id = ?', [user.id]);
   }
   return { created: false, conflict: false, user };
 }

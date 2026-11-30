@@ -2,7 +2,7 @@
 
 // Admin -> Sheets Config: the spreadsheets the ERP syncs, and their connection settings.
 const express = require('express');
-const { getDb } = require('../db/database');
+const { getAppDb } = require('../db/database');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const {
   checkSpreadsheetSource,
@@ -21,8 +21,12 @@ function sendError(res, error) {
   return res.status(error.statusCode).json({ error: error.message, code: error.code, result: error.result });
 }
 
-router.get('/', requireAuth, requireAdmin, (req, res) => {
-  res.json(listSpreadsheetSources(getDb()));
+router.get('/', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    res.json(await listSpreadsheetSources(getAppDb()));
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
 router.post('/:key/check', requireAuth, requireAdmin, async (req, res) => {
@@ -36,7 +40,7 @@ router.post('/:key/check', requireAuth, requireAdmin, async (req, res) => {
 router.put('/:key', requireAuth, requireAdmin, async (req, res) => {
   try {
     const actor = req.user.email || req.user.username;
-    const result = await updateSpreadsheetSource(getDb(), req.params.key, req.body, actor);
+    const result = await updateSpreadsheetSource(getAppDb(), req.params.key, req.body, actor);
     console.log(`Spreadsheet source ${req.params.key} updated by ${actor}`);
     // Pull from the new settings now instead of waiting for the next cycle.
     refreshBulkDatabases().catch(error => console.error('Refresh after spreadsheet change failed:', error.message));

@@ -6,38 +6,41 @@
 // Sign-in still goes through Google, the DWS Hub, or the local dev sign-in;
 // an existing google_sub / hub_sub link on the account is left untouched.
 require('dotenv').config();
-const { getDb, initDb } = require('../db/database');
+const { closeDb, getAppDb, initDb } = require('../db/database');
+const { closePool } = require('../db/pg/pool');
 const { administratorRoleId } = require('../services/roles');
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function seedAdmin(db, { email, username = '' }) {
+// `x` is the app store (db/sql.js): erp.db, or PostgreSQL when DATABASE_URL is set.
+async function seedAdmin(x, { email, username = '' }) {
   const normalizedEmail = String(email || '').trim().toLowerCase();
   if (!EMAIL_PATTERN.test(normalizedEmail)) throw new Error('A valid email address is required');
   const name = String(username || '').trim().slice(0, 120) || normalizedEmail;
 
-  return db.transaction(() => {
-    const adminRoleId = administratorRoleId(db);
-    const existing = db.prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE').get(normalizedEmail);
+  return x.tx(async t => {
+    const adminRoleId = await administratorRoleId(t);
+    const existing = await t.get('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', [normalizedEmail]);
     if (existing) {
-      db.prepare(`
-        UPDATE users SET role_id = ?, is_admin = 1, is_approved = 1, permissions = '[]', tab_permissions = '[]',
+      await t.run(`
+        UPDATE users SET role_id = ?, is_admin = ?, is_approved = ?, permissions = '[]', tab_permissions = '[]',
           updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(adminRoleId, existing.id);
-      return { created: false, user: db.prepare('SELECT * FROM users WHERE id = ?').get(existing.id) };
+      `, [adminRoleId, 1, 1, existing.id]);
+      return { created: false, user: await t.get('SELECT * FROM users WHERE id = ?', [existing.id]) };
     }
-    if (db.prepare('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE').get(name)) {
+    if (await t.get('SELECT 1 AS taken FROM users WHERE LOWER(username) = LOWER(?)', [name])) {
       throw new Error(`Username "${name}" is already taken; pass a different --username`);
     }
-    const result = db.prepare(`
+    const created = await t.get(`
       INSERT INTO users (
-        username, email, password, role_id, is_admin, is_approved,
+        username, email, role_id, is_admin, is_approved,
         permissions, tab_permissions, auth_version
-      ) VALUES (?, ?, NULL, ?, 1, 1, '[]', '[]', 1)
-    `).run(name, normalizedEmail, adminRoleId);
-    return { created: true, user: db.prepare('SELECT * FROM users WHERE id = ?').get(result.lastInsertRowid) };
-  })();
+      ) VALUES (?, ?, ?, ?, ?, '[]', '[]', 1)
+      RETURNING id
+    `, [name, normalizedEmail, adminRoleId, 1, 1]);
+    return { created: true, user: await t.get('SELECT * FROM users WHERE id = ?', [created.id]) };
+  });
 }
 
 function parseArgs(argv) {
@@ -50,16 +53,18 @@ function parseArgs(argv) {
 }
 
 if (require.main === module) {
-  try {
+  (async () => {
     const args = parseArgs(process.argv.slice(2));
-    initDb();
-    const { created, user } = seedAdmin(getDb(), args);
+    await initDb();
+    const { created, user } = await seedAdmin(getAppDb(), args);
     console.log(`${created ? 'Created' : 'Updated'} administrator #${user.id} ${user.username} <${user.email}> (approved)`);
-    getDb().close();
-  } catch (error) {
+  })().catch(error => {
     console.error(`seed:admin failed: ${error.message}`);
     process.exitCode = 1;
-  }
+  }).finally(async () => {
+    closeDb();
+    await closePool().catch(() => {});
+  });
 }
 
 module.exports = { parseArgs, seedAdmin };

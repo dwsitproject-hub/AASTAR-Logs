@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Database = require('better-sqlite3');
+const { SqliteExecutor } = require('../db/sql');
 const {
   hasAssignedAccess,
   isAllowedGoogleIdentity,
@@ -48,11 +49,11 @@ test('Google identity requires a verified exact corporate email and hosted domai
   assert.equal(isAllowedGoogleIdentity({ ...valid, email_verified: false }, 'kpn-corp.com'), false);
 });
 
-test('unknown corporate Google users are created pending with zero access', t => {
+test('unknown corporate Google users are created pending with zero access', async t => {
   const db = temporaryUsers(t);
   db.prepare(`INSERT INTO users (username, password) VALUES ('alice', 'legacy-hash')`).run();
 
-  const result = provisionGoogleUser(db, { email: 'alice@kpn-corp.com', subject: 'google-alice' });
+  const result = await provisionGoogleUser(new SqliteExecutor(db), { email: 'alice@kpn-corp.com', subject: 'google-alice' });
   assert.equal(result.created, true);
   assert.equal(result.conflict, false);
   assert.equal(result.user.username, 'alice@kpn-corp.com');
@@ -63,28 +64,28 @@ test('unknown corporate Google users are created pending with zero access', t =>
   assert.notEqual(result.user.id, db.prepare(`SELECT id FROM users WHERE username = 'alice'`).get().id);
 });
 
-test('an exact pre-linked email keeps its approval and permissions', t => {
+test('an exact pre-linked email keeps its approval and permissions', async t => {
   const db = temporaryUsers(t);
   db.prepare(`
     INSERT INTO users (username, email, password, is_approved, permissions)
     VALUES ('Operations', 'ops@kpn-corp.com', 'legacy-hash', 1, '["finance"]')
   `).run();
 
-  const result = provisionGoogleUser(db, { email: 'ops@kpn-corp.com', subject: 'google-ops' });
+  const result = await provisionGoogleUser(new SqliteExecutor(db), { email: 'ops@kpn-corp.com', subject: 'google-ops' });
   assert.equal(result.created, false);
   assert.equal(result.user.is_approved, 1);
   assert.equal(result.user.google_sub, 'google-ops');
   assert.deepEqual(JSON.parse(result.user.permissions), ['finance']);
 });
 
-test('a changed Google subject for an already linked email requires review', t => {
+test('a changed Google subject for an already linked email requires review', async t => {
   const db = temporaryUsers(t);
   db.prepare(`
     INSERT INTO users (username, email, google_sub, password)
     VALUES ('User', 'user@kpn-corp.com', 'original-subject', 'legacy-hash')
   `).run();
 
-  const result = provisionGoogleUser(db, { email: 'user@kpn-corp.com', subject: 'replacement-subject' });
+  const result = await provisionGoogleUser(new SqliteExecutor(db), { email: 'user@kpn-corp.com', subject: 'replacement-subject' });
   assert.equal(result.conflict, true);
   assert.equal(result.user, null);
 });

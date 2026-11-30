@@ -7,37 +7,51 @@ const {
 } = require('../services/sessionCookie');
 const MATTHEW_EMAIL = String(process.env.MATTHEW_EMAIL || 'matthew.chiu@kpn-corp.com').trim().toLowerCase();
 
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const session = sessionTokenFromRequest(req);
   if (!session.token) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
+  let verified;
   try {
-    const verified = verifySessionToken(session.token);
-    if (!csrfValidForRequest(req, verified.claims, session.transport)) {
-      return res.status(403).json({ code: 'CSRF_INVALID', error: 'Request verification failed' });
-    }
-    req.user = verified.user;
-    req.sessionClaims = verified.claims;
-    req.sessionToken = session.token;
-    req.sessionTransport = session.transport;
-    recordAuthenticatedRequest(req, res);
-    next();
+    verified = await verifySessionToken(session.token);
   } catch (error) {
-    if (session.transport === 'cookie') {
-      recordSessionCookieEvent(req, {
-        token: session.token,
-        eventType: 'rejected',
-        authMethod: 'session-validation',
-        transport: 'cookie',
-      });
-      clearSessionCookie(res);
+    // The account store did not answer: a server problem, not a reason to sign the user out.
+    if (error?.code === 'SESSION_STORE_UNAVAILABLE') {
+      console.error('Session check failed:', error.cause?.message || error.message);
+      return res.status(503).json({ error: 'Sign-in check is temporarily unavailable' });
     }
-    if (error?.code === 'ACCOUNT_PENDING') {
-      return res.status(403).json({ code: 'ACCOUNT_PENDING', error: error.message });
-    }
-    return res.status(401).json({ error: 'Invalid or expired token' });
+    return rejectSession(req, res, session, error);
   }
+  if (!csrfValidForRequest(req, verified.claims, session.transport)) {
+    return res.status(403).json({ code: 'CSRF_INVALID', error: 'Request verification failed' });
+  }
+  req.user = verified.user;
+  req.sessionClaims = verified.claims;
+  req.sessionToken = session.token;
+  req.sessionTransport = session.transport;
+  try {
+    recordAuthenticatedRequest(req, res);
+  } catch (error) {
+    console.error('Activity record failed:', error.message);
+  }
+  return next();
+}
+
+function rejectSession(req, res, session, error) {
+  if (session.transport === 'cookie') {
+    recordSessionCookieEvent(req, {
+      token: session.token,
+      eventType: 'rejected',
+      authMethod: 'session-validation',
+      transport: 'cookie',
+    });
+    clearSessionCookie(res);
+  }
+  if (error?.code === 'ACCOUNT_PENDING') {
+    return res.status(403).json({ code: 'ACCOUNT_PENDING', error: error.message });
+  }
+  return res.status(401).json({ error: 'Invalid or expired token' });
 }
 
 function requireAdmin(req, res, next) {

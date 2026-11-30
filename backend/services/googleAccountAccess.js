@@ -1,5 +1,7 @@
 'use strict';
 
+const { isUniqueViolation } = require('../db/sql');
+
 // Accepts the stored JSON text or an already-parsed list. /auth/me passes the
 // session user (whose lists verifySessionToken has already parsed) through
 // publicUser; JSON.parse on a list throws, which used to drop every page of a
@@ -33,29 +35,29 @@ function hasAssignedAccess(user) {
   return parseJsonList(user?.permissions).length > 0 || parseJsonList(user?.tab_permissions).length > 0;
 }
 
-function provisionGoogleUser(db, { email, subject }) {
-  let user = db.prepare('SELECT * FROM users WHERE google_sub = ?').get(subject);
-  if (!user) user = db.prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE').get(email);
+// `x` is the app store (db/sql.js): SQLite or PostgreSQL.
+async function provisionGoogleUser(x, { email, subject }) {
+  let user = await x.get('SELECT * FROM users WHERE google_sub = ?', [subject]);
+  if (!user) user = await x.get('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', [email]);
 
   if (!user) {
-    let result;
+    let created;
     try {
-      result = db.prepare(`
+      created = await x.get(`
         INSERT INTO users (
-          username, email, google_sub, password, is_admin, is_approved,
+          username, email, google_sub, is_admin, is_approved,
           permissions, tab_permissions, auth_version
-        ) VALUES (?, ?, ?, NULL, 0, 0, '[]', '[]', 1)
-      `).run(email, email, subject);
+        ) VALUES (?, ?, ?, ?, ?, '[]', '[]', 1)
+        RETURNING id
+      `, [email, email, subject, 0, 0]);
     } catch (error) {
-      if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-        return { created: false, conflict: true, user: null };
-      }
+      if (isUniqueViolation(error)) return { created: false, conflict: true, user: null };
       throw error;
     }
     return {
       created: true,
       conflict: false,
-      user: db.prepare('SELECT * FROM users WHERE id = ?').get(result.lastInsertRowid),
+      user: await x.get('SELECT * FROM users WHERE id = ?', [created.id]),
     };
   }
 
@@ -64,22 +66,20 @@ function provisionGoogleUser(db, { email, subject }) {
   }
 
   try {
-    db.prepare(`
+    await x.run(`
       UPDATE users
       SET email = ?, google_sub = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(email, subject, user.id);
+    `, [email, subject, user.id]);
   } catch (error) {
-    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-      return { created: false, conflict: true, user: null };
-    }
+    if (isUniqueViolation(error)) return { created: false, conflict: true, user: null };
     throw error;
   }
 
   return {
     created: false,
     conflict: false,
-    user: db.prepare('SELECT * FROM users WHERE id = ?').get(user.id),
+    user: await x.get('SELECT * FROM users WHERE id = ?', [user.id]),
   };
 }
 

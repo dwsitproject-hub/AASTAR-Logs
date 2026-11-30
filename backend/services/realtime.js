@@ -154,11 +154,6 @@ function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
       return;
     }
 
-    if (securityStatusForRequest(request).isBlocked) {
-      socket.destroy();
-      return;
-    }
-
     const origin = String(request.headers.origin || '').trim();
     if (origin) {
       let sameHost = false;
@@ -169,8 +164,18 @@ function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
       }
     }
 
-    wss.handleUpgrade(request, socket, head, client => {
-      wss.emit('connection', client, request);
+    // A blocked address never gets a socket; if the check itself fails, neither does anyone.
+    securityStatusForRequest(request).then(status => {
+      if (status.isBlocked) {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, client => {
+        wss.emit('connection', client, request);
+      });
+    }).catch(error => {
+      console.error('Realtime security check failed:', error.message);
+      socket.destroy();
     });
   });
 
@@ -182,9 +187,11 @@ function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
       if (!socket.authenticated) socket.close(4001, 'Authentication required');
     }, 10000);
 
+    // Messages that arrive while a sign-in check is running wait for it.
+    let pendingAuth = null;
     const authenticate = token => {
-      try {
-        const verified = verifySessionToken(token);
+      pendingAuth = verifySessionToken(token).then(verified => {
+        if (socket.readyState !== socket.OPEN) return false;
         socket.user = verified.user;
         socket.authenticated = true;
         clearTimeout(authTimeout);
@@ -197,10 +204,11 @@ function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
         });
         sendEditSnapshot(socket);
         return true;
-      } catch {
+      }).catch(() => {
         socket.close(4003, 'Invalid or expired session');
         return false;
-      }
+      });
+      return pendingAuth;
     };
 
     const handshakeSession = sessionTokenFromRequest(request);
@@ -208,6 +216,14 @@ function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
 
     socket.on('pong', () => { socket.isAlive = true; });
     socket.on('message', raw => {
+      if (pendingAuth && !socket.authenticated) {
+        pendingAuth.then(() => handleMessage(raw));
+        return;
+      }
+      handleMessage(raw);
+    });
+
+    function handleMessage(raw) {
       let message;
       try {
         message = JSON.parse(raw.toString());
@@ -227,7 +243,7 @@ function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
       }
 
       authenticate(message.token);
-    });
+    }
 
     socket.on('close', () => {
       clearTimeout(authTimeout);

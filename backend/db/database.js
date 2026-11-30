@@ -1,5 +1,7 @@
 const Database = require('better-sqlite3');
 const path = require('path');
+const { PgExecutor, SqliteExecutor } = require('./sql');
+const { getPool, postgresEnabled } = require('./pg/pool');
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, '../data/erp.db');
 const MATTHEW_EMAIL = String(process.env.MATTHEW_EMAIL || 'matthew.chiu@kpn-corp.com').trim().toLowerCase();
@@ -20,20 +22,38 @@ function getDb() {
   return db;
 }
 
-function initDb() {
+// The accounts, roles and Sheets Config store: PostgreSQL when DATABASE_URL is set
+// (migration phase 1), otherwise erp.db. getDb() stays the raw erp.db handle for the
+// parts that remain in SQLite until phase 2 (sheet cache, legacy Sheets config, Apps Script test).
+let appDb = null;
+function getAppDb() {
+  if (!appDb) appDb = postgresEnabled() ? new PgExecutor(getPool()) : new SqliteExecutor(getDb());
+  return appDb;
+}
+
+// Tests reopen the database between cases.
+function closeDb() {
+  if (db) db.close();
+  db = null;
+  appDb = null;
+}
+
+async function initDb() {
+  // erp.db keeps the parts that move in phase 2 (sheet cache, legacy Sheets config,
+  // Apps Script test) on both engines; the accounts live there only without DATABASE_URL.
+  initSqliteLegacySchema();
+  if (postgresEnabled()) {
+    await requirePostgresSchema(getAppDb());
+  } else {
+    initSqliteSchema();
+  }
+  await enforceRecoveryAccess(getAppDb());
+}
+
+// erp.db tables that stay in SQLite until phase 2, whichever engine holds the accounts.
+function initSqliteLegacySchema() {
   const db = getDb();
-
   db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT UNIQUE NOT NULL,
-      password TEXT,
-      is_admin INTEGER DEFAULT 0,
-      permissions TEXT DEFAULT '[]',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-
     CREATE TABLE IF NOT EXISTS sheets_config (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sheet_id TEXT NOT NULL,
@@ -91,11 +111,36 @@ function initDb() {
       applied_at TEXT NOT NULL
     );
   `);
-
   // Migrate: add range column if missing
   try { db.exec('ALTER TABLE sheets_config ADD COLUMN range TEXT'); } catch {}
   // Migrate: add render_format column. 'unformatted' (default) = SERIAL_NUMBER, 'formatted' = FORMATTED_VALUE.
   try { db.exec("ALTER TABLE sheets_config ADD COLUMN render_format TEXT DEFAULT 'unformatted'"); } catch {}
+}
+
+// The schema comes from the numbered migrations (release.sh / deploy.sh run them).
+async function requirePostgresSchema(x) {
+  const row = await x.get("SELECT to_regclass('app.users') AS users, to_regclass('app.roles') AS roles, to_regclass('app.spreadsheet_sources') AS sources");
+  if (!row?.users || !row?.roles || !row?.sources) {
+    throw new Error('PostgreSQL schema missing: run the migrations (npm run db:migrate) before starting with DATABASE_URL');
+  }
+}
+
+// SQLite only: tables and the one-time conversions of older erp.db files. On
+// PostgreSQL the schema is migrations 0001+, and the data arrives already converted.
+function initSqliteSchema() {
+  const db = getDb();
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      password TEXT,
+      is_admin INTEGER DEFAULT 0,
+      permissions TEXT DEFAULT '[]',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
 
   // Migrate: per-sub-tab access. `tab_permissions` holds an explicit list of
   // sub-tab paths a user can open (Operations / Logistics are granted per-tab).
@@ -152,16 +197,10 @@ function initDb() {
   try { db.exec('ALTER TABLE users ADD COLUMN hub_sub TEXT'); } catch {}
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_hub_sub ON users (hub_sub) WHERE hub_sub IS NOT NULL');
 
-  // The legacy default Admin account is intentionally retired. Matthew remains
-  // the recovery administrator and can manage users through the normal UI.
-  const removedAdmin = db.prepare("DELETE FROM users WHERE LOWER(TRIM(username)) = 'admin'").run();
-  if (removedAdmin.changes) console.log('Legacy Admin account removed.');
-
-  // Link the known recovery administrator to the corporate Google identity.
+  // Old files: link the recovery account's email before the one-time conversions below
+  // read it (enforceRecoveryAccess repeats this on every start, on both engines).
   db.prepare(`
-    UPDATE users
-    SET email = COALESCE(NULLIF(email, ''), ?),
-        is_approved = 1
+    UPDATE users SET email = COALESCE(NULLIF(email, ''), ?), is_approved = 1
     WHERE LOWER(TRIM(username)) = 'matthew'
   `).run(MATTHEW_EMAIL);
 
@@ -177,13 +216,6 @@ function initDb() {
         .run(delegatedAdminsMigration, new Date().toISOString());
     })();
   }
-
-  // The recovery account remains an administrator without resetting delegated roles.
-  db.prepare(`
-    UPDATE users
-    SET is_admin = 1
-    WHERE LOWER(TRIM(COALESCE(email, ''))) = ?
-  `).run(MATTHEW_EMAIL);
 
   // Invalidate every session issued before Google-only authentication became
   // mandatory. The marker makes this a one-time migration, not a restart-wide
@@ -334,20 +366,35 @@ function initDb() {
     })();
   }
 
-  // Ordinary users cannot acquire administrator access through a department grant.
-  try {
-    const rows = db.prepare('SELECT id, email, permissions FROM users WHERE is_admin = 0').all();
-    const updatePermissions = db.prepare('UPDATE users SET permissions = ? WHERE id = ?');
-    for (const row of rows) {
-      if (String(row.email || '').trim().toLowerCase() === MATTHEW_EMAIL) continue;
-      let permissions; try { permissions = JSON.parse(row.permissions || '[]'); } catch { permissions = []; }
-      const cleaned = permissions.filter(permission => permission !== 'admin');
-      if (cleaned.length !== permissions.length) updatePermissions.run(JSON.stringify(cleaned), row.id);
-    }
-  } catch (e) { console.error('ordinary-user admin permission cleanup skipped:', e.message); }
-
-  // Roles (Admin -> Roles): converts existing access once, keeps the recovery account an administrator.
-  require('../services/roles').initRoles(db, { recoveryEmail: MATTHEW_EMAIL });
+  // Roles table and the one-time conversion of pre-role access (SQLite only).
+  require('../services/roles').initRolesSqlite(db);
 }
 
-module.exports = { getDb, initDb };
+// Runs on every start, on SQLite and PostgreSQL alike (portable SQL, db/sql.js).
+async function enforceRecoveryAccess(x) {
+  // The legacy default Admin account is intentionally retired. Matthew remains
+  // the recovery administrator and can manage users through the normal UI.
+  const removedAdmin = await x.run("DELETE FROM users WHERE LOWER(TRIM(username)) = 'admin'");
+  if (removedAdmin.changes) console.log('Legacy Admin account removed.');
+
+  // Link the known recovery administrator to the corporate identity.
+  await x.run(`
+    UPDATE users
+    SET email = COALESCE(NULLIF(email, ''), ?), is_approved = ?
+    WHERE LOWER(TRIM(username)) = 'matthew'
+  `, [MATTHEW_EMAIL, 1]);
+
+  // Ordinary users cannot acquire administrator access through a department grant.
+  const rows = await x.all('SELECT id, email, permissions FROM users WHERE NOT is_admin');
+  for (const row of rows) {
+    if (String(row.email || '').trim().toLowerCase() === MATTHEW_EMAIL) continue;
+    let permissions; try { permissions = JSON.parse(row.permissions || '[]'); } catch { permissions = []; }
+    const cleaned = permissions.filter(permission => permission !== 'admin');
+    if (cleaned.length !== permissions.length) await x.run('UPDATE users SET permissions = ? WHERE id = ?', [JSON.stringify(cleaned), row.id]);
+  }
+
+  // The built-in Administrator role exists, and the recovery account always keeps it.
+  await require('../services/roles').ensureAdministratorRole(x, { recoveryEmail: MATTHEW_EMAIL });
+}
+
+module.exports = { MATTHEW_EMAIL, closeDb, getAppDb, getDb, initDb };

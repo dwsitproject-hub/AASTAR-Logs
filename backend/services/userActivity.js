@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
+const { SqliteExecutor } = require('../db/sql');
 const geoip = require('geoip-lite');
 const nodemailer = require('nodemailer');
 const { buildSecurityAuditAttachment } = require('./securityAuditWorkbook');
@@ -353,14 +354,29 @@ function buildReportContent(summary) {
 }
 
 class UserActivityStore {
-  constructor({ databasePath = process.env.USER_ACTIVITY_DB_PATH || DEFAULT_DB_PATH, geoLookup = defaultGeoLookup } = {}) {
-    this.databasePath = path.resolve(databasePath);
+  constructor({ databasePath = process.env.USER_ACTIVITY_DB_PATH || DEFAULT_DB_PATH, geoLookup = defaultGeoLookup, executor = null } = {}) {
+    this.databasePath = executor ? null : path.resolve(databasePath);
     this.geoLookup = geoLookup;
+    this.executor = executor;
     this.db = null;
     this.pending = new Map();
     this.locationCache = new Map();
   }
 
+  get isPostgres() {
+    return this.executor?.kind === 'postgres';
+  }
+
+  // user_activity.db (tables created on first use), or the PostgreSQL executor with the
+  // `audit` schema from the migrations (DATABASE_URL, migration phase 1).
+  store() {
+    if (this.executor) return this.executor;
+    this.getDb();
+    this.executor = new SqliteExecutor(this.db);
+    return this.executor;
+  }
+
+  // SQLite only.
   getDb() {
     if (this.db) return this.db;
     fs.mkdirSync(path.dirname(this.databasePath), { recursive: true });
@@ -613,22 +629,22 @@ class UserActivityStore {
     this.pending.set(key, next);
   }
 
-  recordFailedLogin({ username, ip, userAgent = '', at = new Date() }) {
+  async recordFailedLogin({ username, ip, userAgent = '', at = new Date() }) {
     const normalizedIp = normalizeIp(ip);
     const location = this.locationFor(normalizedIp);
-    this.getDb().prepare(`
+    await this.store().run(`
       INSERT INTO failed_login_attempts (
         activity_date, occurred_at, username, ip_address, country_code, country,
         region, city, user_agent, device
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `, [
       singaporeDate(at), at.toISOString(), String(username || '').slice(0, 120), normalizedIp,
       location.countryCode, location.country, location.region, location.city,
       String(userAgent || '').slice(0, 500), describeDevice(userAgent),
-    );
+    ]);
   }
 
-  recordAuthenticationEvent({
+  async recordAuthenticationEvent({
     userId = null,
     username = '',
     email = '',
@@ -646,55 +662,59 @@ class UserActivityStore {
   }) {
     const normalizedIp = normalizeIp(ip);
     const location = this.locationFor(normalizedIp);
-    this.getDb().prepare(`
-      INSERT INTO authentication_events (
-        activity_date, occurred_at, user_id, username, email, auth_method,
-        result, reason, credential_supplied, credential_length,
-        credential_pattern, credential_fingerprint, credential_family_fingerprint,
-        ip_address, country_code,
-        country, region, city, user_agent, device
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      singaporeDate(at),
-      at.toISOString(),
-      Number(userId) || null,
-      String(username || '').slice(0, 120),
-      String(email || '').slice(0, 254),
-      String(authMethod || 'unknown').slice(0, 30),
-      String(result || 'unknown').slice(0, 30),
-      String(reason || '').slice(0, 120),
-      credentialSupplied ? 1 : 0,
-      Math.max(0, Math.min(Number(credentialLength) || 0, 256)),
-      String(credentialPattern || '').slice(0, 120),
-      String(credentialFingerprint || '').slice(0, 64),
-      String(credentialFamilyFingerprint || '').slice(0, 64),
-      normalizedIp,
-      location.countryCode,
-      location.country,
-      location.region,
-      location.city,
-      String(userAgent || '').slice(0, 500),
-      describeDevice(userAgent),
+    const common = {
+      activity_date: singaporeDate(at),
+      occurred_at: at.toISOString(),
+      user_id: Number(userId) || null,
+      username: String(username || '').slice(0, 120),
+      email: String(email || '').slice(0, 254),
+      auth_method: String(authMethod || 'unknown').slice(0, 30),
+      result: String(result || 'unknown').slice(0, 30),
+      reason: String(reason || '').slice(0, 120),
+      credential_supplied: credentialSupplied ? 1 : 0,
+    };
+    // The credential fingerprints stay out of PostgreSQL on purpose (CODE-REVIEW M11).
+    const credential = this.isPostgres ? {} : {
+      credential_length: Math.max(0, Math.min(Number(credentialLength) || 0, 256)),
+      credential_pattern: String(credentialPattern || '').slice(0, 120),
+      credential_fingerprint: String(credentialFingerprint || '').slice(0, 64),
+      credential_family_fingerprint: String(credentialFamilyFingerprint || '').slice(0, 64),
+    };
+    const values = {
+      ...common,
+      ...credential,
+      ip_address: normalizedIp,
+      country_code: location.countryCode,
+      country: location.country,
+      region: location.region,
+      city: location.city,
+      user_agent: String(userAgent || '').slice(0, 500),
+      device: describeDevice(userAgent),
+    };
+    const columns = Object.keys(values);
+    await this.store().run(
+      `INSERT INTO authentication_events (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+      Object.values(values),
     );
   }
 
-  recordPageVisit({ page, path: requestPath = '/', referrer = '', ip, userAgent = '', at = new Date() }) {
+  async recordPageVisit({ page, path: requestPath = '/', referrer = '', ip, userAgent = '', at = new Date() }) {
     const normalizedIp = normalizeIp(ip);
     const location = this.locationFor(normalizedIp);
-    this.getDb().prepare(`
+    await this.store().run(`
       INSERT INTO page_visit_events (
         activity_date, occurred_at, page, path, referrer, ip_address,
         country_code, country, region, city, user_agent, device
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `, [
       singaporeDate(at), at.toISOString(), String(page || '').slice(0, 30),
       String(requestPath || '/').slice(0, 240), String(referrer || '').slice(0, 500),
       normalizedIp, location.countryCode, location.country, location.region, location.city,
       String(userAgent || '').slice(0, 500), describeDevice(userAgent),
-    );
+    ]);
   }
 
-  recordUserAction({
+  async recordUserAction({
     user, ip, userAgent = '', method, path: requestPath = '/', statusCode,
     durationMs, changedFields = '', targetReference = '', at = new Date(), completedAt = new Date(),
   }) {
@@ -702,14 +722,14 @@ class UserActivityStore {
     const normalizedIp = normalizeIp(ip);
     const normalizedAgent = String(userAgent || '').slice(0, 500);
     const location = this.locationFor(normalizedIp);
-    this.getDb().prepare(`
+    await this.store().run(`
       INSERT INTO user_action_events (
         activity_date, occurred_at, completed_at, user_id, username, email,
         session_id, method, path, status_code, duration_ms, changed_fields,
         target_reference, ip_address, country_code, country, region, city,
         user_agent, device
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `, [
       singaporeDate(at), at.toISOString(), completedAt.toISOString(), Number(user.id) || null,
       String(user.username).slice(0, 120), String(user.email || '').slice(0, 254),
       sessionIdFor(user, normalizedIp, normalizedAgent), String(method || '').slice(0, 12),
@@ -718,38 +738,41 @@ class UserActivityStore {
       String(changedFields || '').slice(0, 500), String(targetReference || '').slice(0, 1000),
       normalizedIp, location.countryCode, location.country, location.region, location.city,
       normalizedAgent, describeDevice(normalizedAgent),
-    );
+    ]);
   }
 
-  recordSessionCookieEvent({
+  async recordSessionCookieEvent({
     user = null, token = '', eventType, expiresAt = '', authMethod = '', transport = 'cookie',
     ip, userAgent = '', at = new Date(),
   }) {
     const normalizedIp = normalizeIp(ip);
     const location = this.locationFor(normalizedIp);
-    this.getDb().prepare(`
+    // PostgreSQL keeps expires_at as a timestamp: no expiry is NULL there, '' in SQLite.
+    const expiry = expiresAt ? String(expiresAt).slice(0, 40) : (this.isPostgres ? null : '');
+    await this.store().run(`
       INSERT INTO session_cookie_events (
         activity_date, occurred_at, user_id, username, email, event_type,
         session_fingerprint, expires_at, auth_method, transport, cookie_name,
         secure, http_only, same_site, ip_address, country_code, country,
         region, city, user_agent, device
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `, [
       singaporeDate(at), at.toISOString(), Number(user?.id) || null,
       String(user?.username || '').slice(0, 120), String(user?.email || '').slice(0, 254),
       String(eventType || 'unknown').slice(0, 40), sessionFingerprint(token),
-      expiresAt ? String(expiresAt).slice(0, 40) : '', String(authMethod || '').slice(0, 30),
+      expiry, String(authMethod || '').slice(0, 30),
       String(transport || 'cookie').slice(0, 20), SESSION_COOKIE_NAME,
       1, 1, 'None', normalizedIp, location.countryCode, location.country,
       location.region, location.city, String(userAgent || '').slice(0, 500), describeDevice(userAgent),
-    );
+    ]);
   }
 
-  flush() {
+  async flush() {
     if (!this.pending.size) return 0;
     const entries = [...this.pending.values()];
     this.pending.clear();
-    const dailyStatement = this.getDb().prepare(`
+    const x = this.store();
+    const dailyStatement = `
       INSERT INTO daily_user_activity (
         activity_date, session_id, user_id, username, ip_address, country_code,
         country, region, city, user_agent, device, first_seen_at, last_seen_at,
@@ -764,12 +787,12 @@ class UserActivityStore {
         city = excluded.city,
         user_agent = excluded.user_agent,
         device = excluded.device,
-        last_seen_at = MAX(daily_user_activity.last_seen_at, excluded.last_seen_at),
+        last_seen_at = ${x.greatest('daily_user_activity.last_seen_at', 'excluded.last_seen_at')},
         last_path = CASE WHEN excluded.last_seen_at >= daily_user_activity.last_seen_at THEN excluded.last_path ELSE daily_user_activity.last_path END,
         request_count = daily_user_activity.request_count + excluded.request_count,
         login_count = daily_user_activity.login_count + excluded.login_count
-    `);
-    const bucketStatement = this.getDb().prepare(`
+    `;
+    const bucketStatement = `
       INSERT INTO activity_time_buckets (
         bucket_start, session_id, user_id, username, ip_address, country_code,
         country, region, city, user_agent, device, first_seen_at, last_seen_at,
@@ -784,28 +807,27 @@ class UserActivityStore {
         city = excluded.city,
         user_agent = excluded.user_agent,
         device = excluded.device,
-        first_seen_at = MIN(activity_time_buckets.first_seen_at, excluded.first_seen_at),
-        last_seen_at = MAX(activity_time_buckets.last_seen_at, excluded.last_seen_at),
+        first_seen_at = ${x.least('activity_time_buckets.first_seen_at', 'excluded.first_seen_at')},
+        last_seen_at = ${x.greatest('activity_time_buckets.last_seen_at', 'excluded.last_seen_at')},
         last_path = CASE WHEN excluded.last_seen_at >= activity_time_buckets.last_seen_at THEN excluded.last_path ELSE activity_time_buckets.last_path END,
         request_count = activity_time_buckets.request_count + excluded.request_count,
         login_count = activity_time_buckets.login_count + excluded.login_count
-    `);
-    const write = this.getDb().transaction(rows => {
-      for (const row of rows) {
-        dailyStatement.run(
-          row.activityDate, row.sessionId, row.userId, row.username, row.ipAddress,
-          row.countryCode, row.country, row.region, row.city, row.userAgent, row.device,
-          row.firstSeenAt, row.lastSeenAt, row.lastPath, row.requestCount, row.loginCount,
-        );
-        bucketStatement.run(
-          row.bucketStart, row.sessionId, row.userId, row.username, row.ipAddress,
-          row.countryCode, row.country, row.region, row.city, row.userAgent, row.device,
-          row.firstSeenAt, row.lastSeenAt, row.lastPath, row.requestCount, row.loginCount,
-        );
-      }
-    });
+    `;
     try {
-      write(entries);
+      await x.tx(async t => {
+        for (const row of entries) {
+          await t.run(dailyStatement, [
+            row.activityDate, row.sessionId, row.userId, row.username, row.ipAddress,
+            row.countryCode, row.country, row.region, row.city, row.userAgent, row.device,
+            row.firstSeenAt, row.lastSeenAt, row.lastPath, row.requestCount, row.loginCount,
+          ]);
+          await t.run(bucketStatement, [
+            row.bucketStart, row.sessionId, row.userId, row.username, row.ipAddress,
+            row.countryCode, row.country, row.region, row.city, row.userAgent, row.device,
+            row.firstSeenAt, row.lastSeenAt, row.lastPath, row.requestCount, row.loginCount,
+          ]);
+        }
+      });
       return entries.length;
     } catch (error) {
       for (const entry of entries) {
@@ -825,68 +847,68 @@ class UserActivityStore {
     }
   }
 
-  summary(activityDate) {
-    this.flush();
-    const db = this.getDb();
+  async summary(activityDate) {
+    await this.flush();
+    const x = this.store();
     return {
       activityDate,
-      rows: db.prepare('SELECT * FROM daily_user_activity WHERE activity_date = ? ORDER BY username, first_seen_at').all(activityDate),
-      failedLogins: db.prepare('SELECT * FROM failed_login_attempts WHERE activity_date = ? ORDER BY occurred_at').all(activityDate),
-      authEvents: db.prepare('SELECT * FROM authentication_events WHERE activity_date = ? ORDER BY occurred_at').all(activityDate),
-      pageVisits: db.prepare('SELECT * FROM page_visit_events WHERE activity_date = ? ORDER BY occurred_at').all(activityDate),
-      userActions: db.prepare('SELECT * FROM user_action_events WHERE activity_date = ? ORDER BY occurred_at').all(activityDate),
-      sessionCookieEvents: db.prepare('SELECT * FROM session_cookie_events WHERE activity_date = ? ORDER BY occurred_at').all(activityDate),
+      rows: await x.all('SELECT * FROM daily_user_activity WHERE activity_date = ? ORDER BY username, first_seen_at', [activityDate]),
+      failedLogins: await x.all('SELECT * FROM failed_login_attempts WHERE activity_date = ? ORDER BY occurred_at', [activityDate]),
+      authEvents: await x.all('SELECT * FROM authentication_events WHERE activity_date = ? ORDER BY occurred_at', [activityDate]),
+      pageVisits: await x.all('SELECT * FROM page_visit_events WHERE activity_date = ? ORDER BY occurred_at', [activityDate]),
+      userActions: await x.all('SELECT * FROM user_action_events WHERE activity_date = ? ORDER BY occurred_at', [activityDate]),
+      sessionCookieEvents: await x.all('SELECT * FROM session_cookie_events WHERE activity_date = ? ORDER BY occurred_at', [activityDate]),
     };
   }
 
-  periodSummary(startAt, endAt) {
-    this.flush();
-    const db = this.getDb();
+  async periodSummary(startAt, endAt) {
+    await this.flush();
+    const x = this.store();
     const windowStart = startAt.toISOString();
     const windowEnd = endAt.toISOString();
     return {
       windowStart,
       windowEnd,
-      rows: db.prepare(`
+      rows: await x.all(`
         SELECT * FROM activity_time_buckets
         WHERE bucket_start >= ? AND bucket_start < ?
         ORDER BY username, first_seen_at
-      `).all(activityBucket(startAt), windowEnd),
-      failedLogins: db.prepare(`
+      `, [activityBucket(startAt), windowEnd]),
+      failedLogins: await x.all(`
         SELECT * FROM failed_login_attempts
         WHERE occurred_at >= ? AND occurred_at < ?
         ORDER BY occurred_at
-      `).all(windowStart, windowEnd),
-      authEvents: db.prepare(`
+      `, [windowStart, windowEnd]),
+      authEvents: await x.all(`
         SELECT * FROM authentication_events
         WHERE occurred_at >= ? AND occurred_at < ?
         ORDER BY occurred_at
-      `).all(windowStart, windowEnd),
-      pageVisits: db.prepare(`
+      `, [windowStart, windowEnd]),
+      pageVisits: await x.all(`
         SELECT * FROM page_visit_events
         WHERE occurred_at >= ? AND occurred_at < ?
         ORDER BY occurred_at
-      `).all(windowStart, windowEnd),
-      userActions: db.prepare(`
+      `, [windowStart, windowEnd]),
+      userActions: await x.all(`
         SELECT * FROM user_action_events
         WHERE occurred_at >= ? AND occurred_at < ?
         ORDER BY occurred_at
-      `).all(windowStart, windowEnd),
-      sessionCookieEvents: db.prepare(`
+      `, [windowStart, windowEnd]),
+      sessionCookieEvents: await x.all(`
         SELECT * FROM session_cookie_events
         WHERE occurred_at >= ? AND occurred_at < ?
         ORDER BY occurred_at
-      `).all(windowStart, windowEnd),
+      `, [windowStart, windowEnd]),
     };
   }
 
-  claimReport(activityDate, recipient, now = new Date()) {
-    const db = this.getDb();
-    const existing = db.prepare('SELECT * FROM report_runs WHERE activity_date = ?').get(activityDate);
+  async claimReport(activityDate, recipient, now = new Date()) {
+    const x = this.store();
+    const existing = await x.get('SELECT * FROM report_runs WHERE activity_date = ?', [activityDate]);
     if (existing?.status === 'sent') return false;
     if (existing?.status === 'sending' && Date.parse(existing.started_at) > now.getTime() - 30 * 60 * 1000) return false;
     if (existing?.status === 'failed' && Date.parse(existing.started_at) > now.getTime() - 15 * 60 * 1000) return false;
-    db.prepare(`
+    await x.run(`
       INSERT INTO report_runs (activity_date, recipient, status, started_at, sent_at, error)
       VALUES (?, ?, 'sending', ?, NULL, NULL)
       ON CONFLICT(activity_date) DO UPDATE SET
@@ -895,25 +917,25 @@ class UserActivityStore {
         started_at = excluded.started_at,
         sent_at = NULL,
         error = NULL
-    `).run(activityDate, recipient, now.toISOString());
+    `, [activityDate, recipient, now.toISOString()]);
     return true;
   }
 
-  markReport(activityDate, status, error = null, now = new Date()) {
-    this.getDb().prepare(`
+  async markReport(activityDate, status, error = null, now = new Date()) {
+    await this.store().run(`
       UPDATE report_runs SET status = ?, sent_at = ?, error = ? WHERE activity_date = ?
-    `).run(status, status === 'sent' ? now.toISOString() : null, error ? String(error).slice(0, 2000) : null, activityDate);
+    `, [status, status === 'sent' ? now.toISOString() : null, error ? String(error).slice(0, 2000) : null, activityDate]);
   }
 
-  claimPeriodicReport(startAt, endAt, recipient, now = new Date()) {
+  async claimPeriodicReport(startAt, endAt, recipient, now = new Date()) {
     const windowStart = startAt.toISOString();
     const windowEnd = endAt.toISOString();
-    const db = this.getDb();
-    const existing = db.prepare('SELECT * FROM periodic_report_runs WHERE window_end = ?').get(windowEnd);
+    const x = this.store();
+    const existing = await x.get('SELECT * FROM periodic_report_runs WHERE window_end = ?', [windowEnd]);
     if (existing?.status === 'sent') return false;
     if (existing?.status === 'sending' && Date.parse(existing.started_at) > now.getTime() - 30 * 60 * 1000) return false;
     if (existing?.status === 'failed' && Date.parse(existing.started_at) > now.getTime() - 15 * 60 * 1000) return false;
-    db.prepare(`
+    await x.run(`
       INSERT INTO periodic_report_runs (window_end, window_start, recipient, status, started_at, sent_at, error)
       VALUES (?, ?, ?, 'sending', ?, NULL, NULL)
       ON CONFLICT(window_end) DO UPDATE SET
@@ -923,34 +945,30 @@ class UserActivityStore {
         started_at = excluded.started_at,
         sent_at = NULL,
         error = NULL
-    `).run(windowEnd, windowStart, recipient, now.toISOString());
+    `, [windowEnd, windowStart, recipient, now.toISOString()]);
     return true;
   }
 
-  markPeriodicReport(endAt, status, error = null, now = new Date()) {
-    this.getDb().prepare(`
+  async markPeriodicReport(endAt, status, error = null, now = new Date()) {
+    await this.store().run(`
       UPDATE periodic_report_runs SET status = ?, sent_at = ?, error = ? WHERE window_end = ?
-    `).run(status, status === 'sent' ? now.toISOString() : null, error ? String(error).slice(0, 2000) : null, endAt.toISOString());
+    `, [status, status === 'sent' ? now.toISOString() : null, error ? String(error).slice(0, 2000) : null, endAt.toISOString()]);
   }
 
-  purge(retentionDays, now = new Date()) {
+  async purge(retentionDays, now = new Date()) {
     const cutoff = singaporeDate(new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000));
-    const db = this.getDb();
-    const purge = db.transaction(() => {
-      db.prepare('DELETE FROM daily_user_activity WHERE activity_date < ?').run(cutoff);
-      db.prepare('DELETE FROM failed_login_attempts WHERE activity_date < ?').run(cutoff);
-      db.prepare('DELETE FROM authentication_events WHERE activity_date < ?').run(cutoff);
-      db.prepare('DELETE FROM page_visit_events WHERE activity_date < ?').run(cutoff);
-      db.prepare('DELETE FROM user_action_events WHERE activity_date < ?').run(cutoff);
-      db.prepare('DELETE FROM session_cookie_events WHERE activity_date < ?').run(cutoff);
-      db.prepare('DELETE FROM report_runs WHERE activity_date < ?').run(cutoff);
-      db.prepare('DELETE FROM activity_time_buckets WHERE bucket_start < ?').run(`${cutoff}T00:00:00.000Z`);
-      db.prepare('DELETE FROM periodic_report_runs WHERE window_end < ?').run(`${cutoff}T00:00:00.000Z`);
+    await this.store().tx(async t => {
+      for (const table of ['daily_user_activity', 'failed_login_attempts', 'authentication_events', 'page_visit_events',
+        'user_action_events', 'session_cookie_events', 'report_runs']) {
+        await t.run(`DELETE FROM ${table} WHERE activity_date < ?`, [cutoff]);
+      }
+      await t.run('DELETE FROM activity_time_buckets WHERE bucket_start < ?', [`${cutoff}T00:00:00.000Z`]);
+      await t.run('DELETE FROM periodic_report_runs WHERE window_end < ?', [`${cutoff}T00:00:00.000Z`]);
     });
-    purge();
   }
 
   close() {
+    if (this.executor?.kind === 'sqlite') this.executor = null;
     if (!this.db) return;
     this.db.close();
     this.db = null;
@@ -963,8 +981,22 @@ let reportTimer = null;
 let warnedAboutMail = false;
 
 function getStore() {
-  if (!singleton) singleton = new UserActivityStore();
+  if (!singleton) {
+    const { postgresEnabled } = require('../db/pg/pool');
+    singleton = postgresEnabled()
+      ? new UserActivityStore({ executor: require('../db/database').getAppDb() })
+      : new UserActivityStore();
+  }
   return singleton;
+}
+
+// Activity is recorded in the background: a failed write is logged, never shown to the user.
+function inBackground(label, work) {
+  try {
+    Promise.resolve(work()).catch(error => console.error(`${label} failed:`, error.message));
+  } catch (error) {
+    console.error(`${label} failed:`, error.message);
+  }
 }
 
 function activityFromRequest(user, request, { login = false } = {}) {
@@ -989,8 +1021,7 @@ function recordAuthenticatedRequest(request, response = request?.res) {
   const metadata = requestActionMetadata(request);
   response.once('finish', () => {
     const completedAt = new Date();
-    try {
-      getStore().recordUserAction({
+    inBackground('User action record', () => getStore().recordUserAction({
         user: request.user,
         ip: requestIp(request),
         userAgent: request?.headers?.['user-agent'] || '',
@@ -1001,35 +1032,24 @@ function recordAuthenticatedRequest(request, response = request?.res) {
         ...metadata,
         at: startedAt,
         completedAt,
-      });
-    } catch (error) {
-      console.error('User action record failed:', error.message);
-    }
+      }));
   });
 }
 
 function recordPageVisit(request, event) {
-  try {
-    getStore().recordPageVisit({
-      ...event,
-      ip: requestIp(request),
-      userAgent: request?.headers?.['user-agent'] || '',
-    });
-  } catch (error) {
-    console.error('Page visit record failed:', error.message);
-  }
+  inBackground('Page visit record', () => getStore().recordPageVisit({
+    ...event,
+    ip: requestIp(request),
+    userAgent: request?.headers?.['user-agent'] || '',
+  }));
 }
 
 function recordSessionCookieEvent(request, event) {
-  try {
-    getStore().recordSessionCookieEvent({
-      ...event,
-      ip: requestIp(request),
-      userAgent: request?.headers?.['user-agent'] || '',
-    });
-  } catch (error) {
-    console.error('Session cookie event record failed:', error.message);
-  }
+  inBackground('Session cookie event record', () => getStore().recordSessionCookieEvent({
+    ...event,
+    ip: requestIp(request),
+    userAgent: request?.headers?.['user-agent'] || '',
+  }));
 }
 
 function recordLoginSuccess(user, request) {
@@ -1041,27 +1061,19 @@ function recordRealtimeConnection(user, request) {
 }
 
 function recordFailedLogin(request, username) {
-  try {
-    getStore().recordFailedLogin({
-      username,
-      ip: requestIp(request),
-      userAgent: request?.headers?.['user-agent'] || '',
-    });
-  } catch (error) {
-    console.error('Failed login activity record failed:', error.message);
-  }
+  inBackground('Failed login activity record', () => getStore().recordFailedLogin({
+    username,
+    ip: requestIp(request),
+    userAgent: request?.headers?.['user-agent'] || '',
+  }));
 }
 
 function recordAuthenticationEvent(request, event) {
-  try {
-    getStore().recordAuthenticationEvent({
-      ...event,
-      ip: requestIp(request),
-      userAgent: request?.headers?.['user-agent'] || '',
-    });
-  } catch (error) {
-    console.error('Authentication event record failed:', error.message);
-  }
+  inBackground('Authentication event record', () => getStore().recordAuthenticationEvent({
+    ...event,
+    ip: requestIp(request),
+    userAgent: request?.headers?.['user-agent'] || '',
+  }));
 }
 
 function mailConfig() {
@@ -1087,9 +1099,9 @@ async function sendDailyReport(activityDate, { force = false, transporter = null
   const config = mailConfig();
   if (!config.configured && !transporter) throw new Error('SMTP is not configured');
   const store = getStore();
-  if (!force && !store.claimReport(activityDate, config.recipient)) return { skipped: true, activityDate };
-  if (force) store.claimReport(activityDate, config.recipient);
-  const summary = store.summary(activityDate);
+  if (!force && !await store.claimReport(activityDate, config.recipient)) return { skipped: true, activityDate };
+  if (force) await store.claimReport(activityDate, config.recipient);
+  const summary = await store.summary(activityDate);
   const content = buildReportContent(summary);
   const mailer = transporter || nodemailer.createTransport(config.transport);
   try {
@@ -1102,12 +1114,12 @@ async function sendDailyReport(activityDate, { force = false, transporter = null
       html: content.html,
       attachments: [auditAttachment],
     });
-    store.markReport(activityDate, 'sent');
-    store.purge(Math.max(7, Number(process.env.USER_ACTIVITY_RETENTION_DAYS || 90)));
+    await store.markReport(activityDate, 'sent');
+    await store.purge(Math.max(7, Number(process.env.USER_ACTIVITY_RETENTION_DAYS || 90)));
     console.log(`User activity report sent for ${activityDate} to ${config.recipient}`);
     return { sent: true, activityDate, recipient: config.recipient, messageId: info.messageId };
   } catch (error) {
-    store.markReport(activityDate, 'failed', error.message);
+    await store.markReport(activityDate, 'failed', error.message).catch(() => {});
     throw error;
   }
 }
@@ -1120,10 +1132,10 @@ async function sendShiftReport({ startAt, endAt, scheduled = true, transporter =
   }
   if (endAt <= startAt) throw new Error('Report window end must be after its start');
   const store = getStore();
-  if (scheduled && !store.claimPeriodicReport(startAt, endAt, config.recipient)) {
+  if (scheduled && !await store.claimPeriodicReport(startAt, endAt, config.recipient)) {
     return { skipped: true, windowStart: startAt.toISOString(), windowEnd: endAt.toISOString() };
   }
-  const summary = store.periodSummary(startAt, endAt);
+  const summary = await store.periodSummary(startAt, endAt);
   const content = buildReportContent(summary);
   const mailer = transporter || nodemailer.createTransport(config.transport);
   try {
@@ -1136,8 +1148,8 @@ async function sendShiftReport({ startAt, endAt, scheduled = true, transporter =
       html: content.html,
       attachments: [auditAttachment],
     });
-    if (scheduled) store.markPeriodicReport(endAt, 'sent');
-    store.purge(Math.max(7, Number(process.env.USER_ACTIVITY_RETENTION_DAYS || 90)));
+    if (scheduled) await store.markPeriodicReport(endAt, 'sent');
+    await store.purge(Math.max(7, Number(process.env.USER_ACTIVITY_RETENTION_DAYS || 90)));
     console.log(`User activity report sent for ${summary.windowStart} to ${summary.windowEnd} to ${config.recipient}`);
     return {
       sent: true,
@@ -1147,7 +1159,7 @@ async function sendShiftReport({ startAt, endAt, scheduled = true, transporter =
       messageId: info.messageId,
     };
   } catch (error) {
-    if (scheduled) store.markPeriodicReport(endAt, 'failed', error.message);
+    if (scheduled) await store.markPeriodicReport(endAt, 'failed', error.message).catch(() => {});
     throw error;
   }
 }
@@ -1166,10 +1178,10 @@ async function maybeSendScheduledReport(now = new Date()) {
 }
 
 function startUserActivity() {
-  getStore().getDb();
+  getStore().store();
   if (!flushTimer) {
     flushTimer = setInterval(() => {
-      try { getStore().flush(); } catch (error) { console.error('User activity flush failed:', error.message); }
+      getStore().flush().catch(error => console.error('User activity flush failed:', error.message));
     }, FLUSH_INTERVAL_MS);
     flushTimer.unref?.();
   }
@@ -1179,16 +1191,17 @@ function startUserActivity() {
     reportTimer = setInterval(runReport, REPORT_CHECK_INTERVAL_MS);
     reportTimer.unref?.();
   }
-  console.log(`User activity logging started (${getStore().databasePath})`);
+  console.log(`User activity logging started (${getStore().databasePath || 'PostgreSQL, schema audit'})`);
 }
 
-function stopUserActivity() {
+// Flushes the buffered activity before the process exits.
+async function stopUserActivity() {
   if (flushTimer) clearInterval(flushTimer);
   if (reportTimer) clearInterval(reportTimer);
   flushTimer = null;
   reportTimer = null;
   if (singleton) {
-    try { singleton.flush(); } catch {}
+    try { await singleton.flush(); } catch (error) { console.error('Activity flush failed:', error.message); }
     singleton.close();
   }
   singleton = null;

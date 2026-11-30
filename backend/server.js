@@ -6,7 +6,8 @@ const cors = require('cors');
 const helmet = require('helmet');
 const compression = require('compression');
 const rateLimit = require('express-rate-limit');
-const { getDb, initDb } = require('./db/database');
+const { getAppDb, getDb, initDb } = require('./db/database');
+const { closePool, postgresEnabled } = require('./db/pg/pool');
 const authRoutes = require('./routes/auth');
 const usersRoutes = require('./routes/users');
 const sheetsRoutes = require('./routes/sheets');
@@ -78,18 +79,35 @@ const blockedIpExemptions = new Set([
   '/api/auth/sso/callback',
   '/api/auth/page-visit',
 ]);
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   if (!req.path.startsWith('/api/') || blockedIpExemptions.has(req.path) || req.path.startsWith('/api/test/apps-script-sheet')) {
     return next();
   }
-  if (securityStatusForRequest(req).isBlocked) {
+  let status;
+  try {
+    status = await securityStatusForRequest(req);
+  } catch (error) {
+    // Without the store the ERP cannot answer anyway; never let a blocked address through.
+    console.error('IP security check failed:', error.message);
+    return res.status(503).json({ error: 'Service temporarily unavailable' });
+  }
+  if (status.isBlocked) {
     // Only the document gate may pass; blocked IPs still cannot use ERP APIs.
     if (req.path === '/api/auth/gate' && showRealLogin(req)) return next();
     clearSessionCookie(res);
     return sendLoginDenied(req, res, { decoyStatus: 403 });
   }
-  next();
+  return next();
 });
+
+// Allowlisted addresses skip the sign-in rate limits (express-rate-limit awaits this).
+async function allowlistedRequest(req) {
+  try {
+    return (await securityStatusForRequest(req)).isAllowlisted;
+  } catch {
+    return false;
+  }
+}
 
 const loginRateLimitHandler = authMethod => (req, res) => {
   const isGoogle = authMethod === 'google';
@@ -115,7 +133,7 @@ const loginRateLimitHandler = authMethod => (req, res) => {
 const passwordLoginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: Number(process.env.PASSWORD_LOGIN_RATE_LIMIT || 30),
-  skip: req => securityStatusForRequest(req).isAllowlisted,
+  skip: allowlistedRequest,
   standardHeaders: true,
   legacyHeaders: false,
   handler: loginRateLimitHandler('password'),
@@ -125,7 +143,7 @@ app.use('/api/auth/login', passwordLoginLimiter);
 const googleLoginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: Number(process.env.GOOGLE_LOGIN_RATE_LIMIT || 200),
-  skip: req => securityStatusForRequest(req).isAllowlisted,
+  skip: allowlistedRequest,
   standardHeaders: true,
   legacyHeaders: false,
   handler: loginRateLimitHandler('google'),
@@ -136,7 +154,7 @@ app.use('/api/auth/google', googleLoginLimiter);
 const hubSsoLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: Number(process.env.DWS_HUB_LOGIN_RATE_LIMIT || 300),
-  skip: req => securityStatusForRequest(req).isAllowlisted,
+  skip: allowlistedRequest,
   standardHeaders: true,
   legacyHeaders: false,
   handler: (req, res) => {
@@ -195,11 +213,11 @@ app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
 // Readiness for the load balancer / monitoring: the user DB answers and the
 // Google Sheets mirror is not stale. No data or configuration details are exposed.
 const READY_MAX_SYNC_AGE_MS = Number(process.env.READY_MAX_SYNC_AGE_MS || 5 * 60 * 1000);
-app.get('/api/ready', (req, res) => {
+app.get('/api/ready', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   let database = true;
   try {
-    getDb().prepare('SELECT 1').get();
+    await getAppDb().get('SELECT 1 AS ok');
   } catch {
     database = false;
   }
@@ -212,6 +230,7 @@ app.get('/api/ready', (req, res) => {
     database,
     sheetsSyncAgeSeconds: syncAgeMs === null ? null : Math.round(syncAgeMs / 1000),
     pendingSheetWrites: sheetMutationStats().pending,
+    store: postgresEnabled() ? 'postgres' : 'sqlite',
     uptimeSeconds: Math.round(process.uptime()),
   });
 });
@@ -230,20 +249,29 @@ app.use((error, req, res, _next) => {
   return res.status(500).json({ error: 'Internal server error' });
 });
 
-initDb();
-// Spreadsheet IDs and accounts come from Admin -> Sheets Config; apply them before the first sync.
-initSpreadsheetSources(getDb());
-getLoginSecurityStore();
-startUserActivity();
-attachRealtime(server, { allowedOrigins });
-appsScriptSheetSync.start();
-// The legacy indexed SA cache and standalone stock poller are intentionally
-// disabled. Only the spreadsheets in Admin -> Sheets Config (bulkDataSync) pull data now.
-startBulkDataSync();
-setTimeout(() => preloadDashboards('startup'), 8000);
+// Accounts, roles, Sheets Config, IP security and the activity log live in the app store:
+// PostgreSQL when DATABASE_URL is set (migration phase 1), otherwise the SQLite files.
+async function start() {
+  await initDb();
+  // Spreadsheet IDs and accounts come from Admin -> Sheets Config; apply them before the first sync.
+  await initSpreadsheetSources(getAppDb());
+  getLoginSecurityStore();
+  startUserActivity();
+  attachRealtime(server, { allowedOrigins });
+  appsScriptSheetSync.start();
+  // The legacy indexed SA cache and standalone stock poller are intentionally
+  // disabled. Only the spreadsheets in Admin -> Sheets Config (bulkDataSync) pull data now.
+  startBulkDataSync();
+  setTimeout(() => preloadDashboards('startup'), 8000);
 
-server.listen(PORT, HOST, () => {
-  console.log(`ERP backend running on ${HOST}:${PORT}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`ERP backend running on ${HOST}:${PORT} (data store: ${postgresEnabled() ? 'PostgreSQL' : 'SQLite'})`);
+  });
+}
+
+start().catch(error => {
+  console.error('Start-up failed:', error.message);
+  process.exit(1);
 });
 
 // Keep serving when one request's promise rejects outside a handler's try/catch
@@ -263,9 +291,10 @@ function shutdown(signal) {
   setTimeout(() => process.exit(1), 10 * 1000).unref();
   stopBulkDataSync();
   closeRealtime();
-  server.close(() => {
-    try { stopUserActivity(); } catch (error) { console.error('Activity flush failed:', error.message); }
+  server.close(async () => {
+    try { await stopUserActivity(); } catch (error) { console.error('Activity flush failed:', error.message); }
     try { getDb().close(); } catch {}
+    try { await closePool(); } catch {}
     process.exit(0);
   });
   server.closeIdleConnections?.();

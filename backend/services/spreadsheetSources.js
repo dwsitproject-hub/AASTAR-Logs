@@ -22,8 +22,10 @@ function httpError(statusCode, code, message, details = {}) {
   return Object.assign(new Error(message), { statusCode, code, ...details });
 }
 
-function ensureTables(db) {
-  db.exec(`
+// SQLite only; on PostgreSQL the tables are migration 0002.
+async function ensureTables(x) {
+  if (x.kind !== 'sqlite') return;
+  await x.exec(`
     CREATE TABLE IF NOT EXISTS spreadsheet_sources (
       key TEXT PRIMARY KEY,
       sheet_id TEXT NOT NULL DEFAULT '',
@@ -46,20 +48,20 @@ function ensureTables(db) {
   `);
 }
 
-function seed(db) {
-  const insert = db.prepare(`
-    INSERT OR IGNORE INTO spreadsheet_sources (key, sheet_id, service_account_email, enabled, updated_at, updated_by)
-    VALUES (?, ?, ?, ?, ?, 'initial setup')
-  `);
+async function seed(x) {
   const now = new Date().toISOString();
   for (const sheet of SPREADSHEETS) {
     const values = SEED_VALUES.get(sheet.key);
-    insert.run(sheet.key, values.sheetId, values.serviceAccountEmail, values.sheetId ? 1 : 0, now);
+    await x.run(`
+      INSERT INTO spreadsheet_sources (key, sheet_id, service_account_email, enabled, updated_at, updated_by)
+      VALUES (?, ?, ?, ?, ?, 'initial setup')
+      ON CONFLICT (key) DO NOTHING
+    `, [sheet.key, values.sheetId, values.serviceAccountEmail, values.sheetId ? 1 : 0, now]);
   }
 }
 
-function rowFor(db, key) {
-  return db.prepare('SELECT * FROM spreadsheet_sources WHERE key = ?').get(key);
+async function rowFor(x, key) {
+  return x.get('SELECT * FROM spreadsheet_sources WHERE key = ?', [key]);
 }
 
 function spreadsheetFor(key) {
@@ -76,9 +78,9 @@ function effectiveSheetId(sheet, row) {
 
 // Points every data source at its spreadsheet's stored settings. The definition
 // objects are shared, so the sync and the writers pick the change up at once.
-function applySpreadsheetSources(db) {
+async function applySpreadsheetSources(x) {
   for (const sheet of SPREADSHEETS) {
-    const row = rowFor(db, sheet.key);
+    const row = await rowFor(x, sheet.key);
     for (const definition of DATA_DATABASES.filter(item => item.spreadsheet === sheet.key)) {
       definition.sheetId = effectiveSheetId(sheet, row);
       definition.serviceAccountEmail = row?.service_account_email || definition.serviceAccountEmail;
@@ -86,10 +88,10 @@ function applySpreadsheetSources(db) {
   }
 }
 
-function initSpreadsheetSources(db) {
-  ensureTables(db);
-  seed(db);
-  applySpreadsheetSources(db);
+async function initSpreadsheetSources(x) {
+  await ensureTables(x);
+  await seed(x);
+  await applySpreadsheetSources(x);
 }
 
 function parseSheetId(input) {
@@ -127,8 +129,8 @@ function storedDataInfo(definition) {
   }
 }
 
-function describe(db, sheet) {
-  const row = rowFor(db, sheet.key);
+async function describe(x, sheet) {
+  const row = await rowFor(x, sheet.key);
   const syncStates = bulkDataSync.databaseSyncStates();
   const databases = DATA_DATABASES.filter(item => item.spreadsheet === sheet.key).map(definition => {
     const tabs = definition.sources.map(source => ({ tab: source.tab, range: source.range, writes: sourceWrites(definition, source) }));
@@ -140,10 +142,10 @@ function describe(db, sheet) {
       sync: syncStates[definition.name] || null,
     };
   });
-  const changes = db.prepare(`
+  const changes = await x.all(`
     SELECT field, old_value, new_value, changed_by, changed_at
     FROM spreadsheet_source_changes WHERE key = ? ORDER BY id DESC LIMIT 10
-  `).all(sheet.key);
+  `, [sheet.key]);
   return {
     key: sheet.key,
     label: sheet.label,
@@ -162,11 +164,13 @@ function describe(db, sheet) {
   };
 }
 
-function listSpreadsheetSources(db) {
+async function listSpreadsheetSources(x) {
+  const spreadsheets = [];
+  for (const sheet of SPREADSHEETS) spreadsheets.push(await describe(x, sheet));
   return {
     copiesOnly: sheetsCopiesOnly(),
     serviceAccounts: bulkDataSync.availableServiceAccounts(),
-    spreadsheets: SPREADSHEETS.map(sheet => describe(db, sheet)),
+    spreadsheets,
   };
 }
 
@@ -206,9 +210,9 @@ async function checkSpreadsheetSource(key, input, deps = bulkDataSync) {
   return result;
 }
 
-async function updateSpreadsheetSource(db, key, input, actor, deps = bulkDataSync) {
+async function updateSpreadsheetSource(x, key, input, actor, deps = bulkDataSync) {
   const checked = await checkSpreadsheetSource(key, input, deps);
-  const current = rowFor(db, key);
+  const current = await rowFor(x, key);
   const next = {
     sheet_id: checked.sheetId || (checked.enabled ? '' : current?.sheet_id || ''),
     service_account_email: checked.serviceAccountEmail || current?.service_account_email || '',
@@ -216,30 +220,32 @@ async function updateSpreadsheetSource(db, key, input, actor, deps = bulkDataSyn
   };
   const now = new Date().toISOString();
   const changedBy = String(actor || 'unknown').slice(0, 254);
-  db.transaction(() => {
-    const record = db.prepare(`
-      INSERT INTO spreadsheet_source_changes (key, field, old_value, new_value, changed_by, changed_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    for (const field of ['sheet_id', 'service_account_email', 'enabled']) {
-      const before = current ? String(current[field]) : '';
-      const after = String(next[field]);
-      if (before !== after) record.run(key, field, before, after, changedBy, now);
-    }
-    db.prepare(`
+  await x.tx(async t => {
+    // The source row first: on PostgreSQL the change history references it.
+    await t.run(`
       INSERT INTO spreadsheet_sources (key, sheet_id, service_account_email, enabled, updated_at, updated_by)
-      VALUES (@key, @sheet_id, @service_account_email, @enabled, @updated_at, @updated_by)
-      ON CONFLICT(key) DO UPDATE SET
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (key) DO UPDATE SET
         sheet_id = excluded.sheet_id,
         service_account_email = excluded.service_account_email,
         enabled = excluded.enabled,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
-    `).run({ key, ...next, updated_at: now, updated_by: changedBy });
-  })();
-  applySpreadsheetSources(db);
+    `, [key, next.sheet_id, next.service_account_email, next.enabled, now, changedBy]);
+    for (const field of ['sheet_id', 'service_account_email', 'enabled']) {
+      const before = current ? String(current[field]) : '';
+      const after = String(next[field]);
+      if (before !== after) {
+        await t.run(`
+          INSERT INTO spreadsheet_source_changes (key, field, old_value, new_value, changed_by, changed_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `, [key, field, before, after, changedBy, now]);
+      }
+    }
+  });
+  await applySpreadsheetSources(x);
   bulkDataSync.forgetDatabaseSyncState(DATA_DATABASES.filter(item => item.spreadsheet === key).map(item => item.name));
-  return { spreadsheet: describe(db, spreadsheetFor(key)), check: checked };
+  return { spreadsheet: await describe(x, spreadsheetFor(key)), check: checked };
 }
 
 module.exports = {

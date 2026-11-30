@@ -22,14 +22,14 @@ test('seed:admin creates one approved administrator and the dev sign-in issues i
   process.env.LOCAL_DEV_LOGIN_EMAIL = 'dev.admin@example.com';
 
   const express = require('express');
-  const { initDb, getDb } = require('../db/database');
+  const { getAppDb, initDb, getDb } = require('../db/database');
   const { seedAdmin } = require('../scripts/seed-admin');
   const authRoutes = require('../routes/auth');
   const { SESSION_COOKIE_NAME } = require('../services/sessionCookie');
   const { stopUserActivity } = require('../services/userActivity');
   const { getLoginSecurityStore } = require('../services/loginSecurity');
 
-  initDb();
+  await initDb();
   const db = getDb();
   const app = express();
   app.use(express.json());
@@ -39,7 +39,7 @@ test('seed:admin creates one approved administrator and the dev sign-in issues i
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    stopUserActivity();
+    await stopUserActivity();
     getLoginSecurityStore().close?.();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true });
@@ -52,20 +52,20 @@ test('seed:admin creates one approved administrator and the dev sign-in issues i
   assert.equal(beforeSeed.status, 403, 'no session before the account is seeded');
   assert.equal(beforeSeed.headers.get('set-cookie'), null);
 
-  const created = seedAdmin(db, { email: 'Dev.Admin@Example.com', username: 'Dev Admin' });
+  const created = await seedAdmin(getAppDb(), { email: 'Dev.Admin@Example.com', username: 'Dev Admin' });
   assert.equal(created.created, true);
   assert.equal(created.user.email, 'dev.admin@example.com');
   assert.equal(created.user.is_admin, 1);
   assert.equal(created.user.is_approved, 1);
 
   db.prepare('UPDATE users SET is_admin = 0 WHERE id = ?').run(created.user.id);
-  const again = seedAdmin(db, { email: 'dev.admin@example.com' });
+  const again = await seedAdmin(getAppDb(), { email: 'dev.admin@example.com' });
   assert.equal(again.created, false, 're-running promotes the same account');
   assert.equal(again.user.id, created.user.id);
   assert.equal(again.user.is_admin, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM users').get().n, 1);
-  assert.throws(() => seedAdmin(db, { email: 'other@example.com', username: 'dev admin' }), /already taken/);
-  assert.throws(() => seedAdmin(db, { email: 'nope' }), /valid email/);
+  await assert.rejects(() => seedAdmin(getAppDb(), { email: 'other@example.com', username: 'dev admin' }), /already taken/);
+  await assert.rejects(() => seedAdmin(getAppDb(), { email: 'nope' }), /valid email/);
 
   const response = await fetch(`${baseUrl}/api/auth/dev-login`, { method: 'POST' });
   assert.equal(response.status, 200);

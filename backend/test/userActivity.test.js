@@ -17,21 +17,38 @@ const {
   requestActionMetadata,
   singaporeDate,
 } = require('../services/userActivity');
+const { SKIP_POSTGRES, createTestDatabase } = require('./helpers/postgres');
 
 process.env.SESSION_AUDIT_HMAC_KEY ||= 'test-session-audit-hmac-key';
 
-function temporaryStore(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-user-activity-'));
-  const store = new UserActivityStore({
-    databasePath: path.join(directory, 'activity.db'),
-    geoLookup: () => ({ countryCode: 'SG', country: 'Singapore', region: '01', city: 'Singapore' }),
-  });
-  t.after(() => {
-    store.close();
-    fs.rmSync(directory, { recursive: true, force: true });
-  });
-  return store;
-}
+const geoLookup = () => ({ countryCode: 'SG', country: 'Singapore', region: '01', city: 'Singapore' });
+
+// The store scenarios run on SQLite (user_activity.db) and, with TEST_DATABASE_URL, on
+// PostgreSQL (schema audit), each in a fresh database.
+const engines = [
+  {
+    name: 'SQLite',
+    skip: false,
+    async open(t) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-user-activity-'));
+      const store = new UserActivityStore({ databasePath: path.join(directory, 'activity.db'), geoLookup });
+      t.after(() => {
+        store.close();
+        fs.rmSync(directory, { recursive: true, force: true });
+      });
+      return store;
+    },
+  },
+  {
+    name: 'PostgreSQL',
+    skip: SKIP_POSTGRES,
+    async open(t) {
+      const database = await createTestDatabase('activity');
+      t.after(() => database.drop());
+      return new UserActivityStore({ executor: database.executor, geoLookup });
+    },
+  },
+];
 
 test('IP, device and Singapore date helpers normalize report values', () => {
   assert.equal(normalizeIp('::ffff:203.0.113.5'), '203.0.113.5');
@@ -86,8 +103,9 @@ test('scheduled reports use fixed 19:00-07:00 and 07:00-19:00 Singapore windows'
   assert.equal(current.endAt.toISOString(), '2026-08-26T03:30:00.000Z');
 });
 
-test('activity is aggregated by session and Singapore calendar day', t => {
-  const store = temporaryStore(t);
+for (const engine of engines) {
+test(`${engine.name}: activity is aggregated by session and Singapore calendar day`, { skip: engine.skip }, async t => {
+  const store = await engine.open(t);
   const user = { id: 7, username: 'Matthew', jti: 'session-1' };
   store.recordActivity({
     user,
@@ -104,13 +122,13 @@ test('activity is aggregated by session and Singapore calendar day', t => {
     path: '/api/sheets/export-summary',
     at: new Date('2026-08-25T01:03:00.000Z'),
   });
-  store.recordFailedLogin({
+  await store.recordFailedLogin({
     username: 'Matthew',
     ip: '203.0.113.5',
     userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/120.0',
     at: new Date('2026-08-25T01:05:00.000Z'),
   });
-  store.recordAuthenticationEvent({
+  await store.recordAuthenticationEvent({
     userId: 7,
     username: 'Matthew',
     email: 'matthew.chiu@kpn-corp.com',
@@ -122,12 +140,12 @@ test('activity is aggregated by session and Singapore calendar day', t => {
     userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/120.0',
     at: new Date('2026-08-25T01:01:00.000Z'),
   });
-  store.recordPageVisit({
+  await store.recordPageVisit({
     page: 'login', path: '/login', referrer: 'https://example.test/',
     ip: '203.0.113.5', userAgent: 'Test agent',
     at: new Date('2026-08-25T01:02:00.000Z'),
   });
-  store.recordUserAction({
+  await store.recordUserAction({
     user: { ...user, email: 'matthew.chiu@kpn-corp.com' },
     ip: '203.0.113.5', userAgent: 'Test agent', method: 'PATCH',
     path: '/api/sheets/vessel/7', statusCode: 200, durationMs: 18,
@@ -135,7 +153,7 @@ test('activity is aggregated by session and Singapore calendar day', t => {
     at: new Date('2026-08-25T01:04:00.000Z'),
     completedAt: new Date('2026-08-25T01:04:00.018Z'),
   });
-  store.recordSessionCookieEvent({
+  await store.recordSessionCookieEvent({
     user: { ...user, email: 'matthew.chiu@kpn-corp.com' },
     token: 'test.session.token', eventType: 'issued',
     expiresAt: '2026-08-25T09:00:00.000Z', authMethod: 'google', transport: 'cookie',
@@ -143,7 +161,7 @@ test('activity is aggregated by session and Singapore calendar day', t => {
     at: new Date('2026-08-25T01:06:00.000Z'),
   });
 
-  const summary = store.summary('2026-08-25');
+  const summary = await store.summary('2026-08-25');
   assert.equal(summary.rows.length, 1);
   assert.equal(summary.rows[0].username, 'Matthew');
   assert.equal(summary.rows[0].city, 'Singapore');
@@ -166,8 +184,8 @@ test('activity is aggregated by session and Singapore calendar day', t => {
   assert.equal(Object.hasOwn(summary.sessionCookieEvents[0], 'token'), false);
 });
 
-test('daily email content includes activity totals and escapes user data', t => {
-  const store = temporaryStore(t);
+test(`${engine.name}: daily email content includes activity totals and escapes user data`, { skip: engine.skip }, async t => {
+  const store = await engine.open(t);
   store.recordActivity({
     user: { id: 8, username: '<Admin>', jti: 'session-2' },
     ip: '203.0.113.8',
@@ -176,7 +194,7 @@ test('daily email content includes activity totals and escapes user data', t => 
     login: true,
     at: new Date('2026-08-25T02:00:00.000Z'),
   });
-  const content = buildReportContent(store.summary('2026-08-25'));
+  const content = buildReportContent(await store.summary('2026-08-25'));
   assert.match(content.subject, /25 Aug 2026/);
   assert.match(content.text, /Users: 1/);
   assert.match(content.text, /Logins: 1/);
@@ -184,8 +202,8 @@ test('daily email content includes activity totals and escapes user data', t => 
   assert.doesNotMatch(content.html, /<Admin>/);
 });
 
-test('period summary includes only activity inside the selected shift', t => {
-  const store = temporaryStore(t);
+test(`${engine.name}: period summary includes only activity inside the selected shift`, { skip: engine.skip }, async t => {
+  const store = await engine.open(t);
   const user = { id: 7, username: 'Matthew', jti: 'shift-session' };
   const record = at => store.recordActivity({
     user,
@@ -200,7 +218,7 @@ test('period summary includes only activity inside the selected shift', t => {
   record('2026-08-25T22:55:00.000Z');
   record('2026-08-25T23:05:00.000Z');
 
-  const summary = store.periodSummary(
+  const summary = await store.periodSummary(
     new Date('2026-08-25T11:00:00.000Z'),
     new Date('2026-08-25T23:00:00.000Z'),
   );
@@ -210,18 +228,32 @@ test('period summary includes only activity inside the selected shift', t => {
   assert.equal(summary.windowEnd, '2026-08-25T23:00:00.000Z');
 });
 
-test('report claims prevent duplicate daily delivery', t => {
-  const store = temporaryStore(t);
-  assert.equal(store.claimReport('2026-08-25', 'matthew.chiu@kpn-corp.com'), true);
-  store.markReport('2026-08-25', 'sent');
-  assert.equal(store.claimReport('2026-08-25', 'matthew.chiu@kpn-corp.com'), false);
+test(`${engine.name}: report claims prevent duplicate daily delivery`, { skip: engine.skip }, async t => {
+  const store = await engine.open(t);
+  assert.equal(await store.claimReport('2026-08-25', 'matthew.chiu@kpn-corp.com'), true);
+  await store.markReport('2026-08-25', 'sent');
+  assert.equal(await store.claimReport('2026-08-25', 'matthew.chiu@kpn-corp.com'), false);
 });
 
-test('periodic report claims prevent duplicate shift delivery', t => {
-  const store = temporaryStore(t);
+test(`${engine.name}: periodic report claims prevent duplicate shift delivery`, { skip: engine.skip }, async t => {
+  const store = await engine.open(t);
   const startAt = new Date('2026-08-25T11:00:00.000Z');
   const endAt = new Date('2026-08-25T23:00:00.000Z');
-  assert.equal(store.claimPeriodicReport(startAt, endAt, 'matthew.chiu@kpn-corp.com'), true);
-  store.markPeriodicReport(endAt, 'sent');
-  assert.equal(store.claimPeriodicReport(startAt, endAt, 'matthew.chiu@kpn-corp.com'), false);
+  assert.equal(await store.claimPeriodicReport(startAt, endAt, 'matthew.chiu@kpn-corp.com'), true);
+  await store.markPeriodicReport(endAt, 'sent');
+  assert.equal(await store.claimPeriodicReport(startAt, endAt, 'matthew.chiu@kpn-corp.com'), false);
 });
+
+test(`${engine.name}: purge keeps recent activity and removes old activity`, { skip: engine.skip }, async t => {
+  const store = await engine.open(t);
+  const user = { id: 9, username: 'Ann', jti: 'purge-session' };
+  store.recordActivity({ user, ip: '203.0.113.9', userAgent: 'x', path: '/a', at: new Date('2026-05-01T01:00:00.000Z') });
+  store.recordActivity({ user, ip: '203.0.113.9', userAgent: 'x', path: '/b', at: new Date('2026-08-25T01:00:00.000Z') });
+  await store.recordFailedLogin({ username: 'Ann', ip: 'Unknown', at: new Date('2026-05-01T02:00:00.000Z') });
+  await store.flush();
+  await store.purge(30, new Date('2026-08-26T00:00:00.000Z'));
+  assert.equal((await store.summary('2026-05-01')).rows.length, 0);
+  assert.equal((await store.summary('2026-05-01')).failedLogins.length, 0);
+  assert.equal((await store.summary('2026-08-25')).rows.length, 1);
+});
+}

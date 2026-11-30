@@ -13,17 +13,17 @@ test('admins add, edit and delete users; the recovery account and their own admi
 
   const express = require('express');
   const jwt = require('jsonwebtoken');
-  const { initDb, getDb } = require('../db/database');
+  const { getAppDb, initDb, getDb } = require('../db/database');
   const { jwtSecret } = require('../config/config');
   const { requireAuth } = require('../middleware/auth');
   const { SESSION_COOKIE_NAME } = require('../services/sessionCookie');
   const { administratorRoleId, createRole } = require('../services/roles');
   const { stopUserActivity } = require('../services/userActivity');
-  initDb();
+  await initDb();
   const db = getDb();
-  const adminRole = administratorRoleId(db);
-  const viewers = createRole(db, { name: 'Vessel viewers', tab_permissions: ['/logistics/vessel-status'] }, 'test');
-  const finance = createRole(db, { name: 'Finance', permissions: ['finance'] }, 'test');
+  const adminRole = await administratorRoleId(getAppDb());
+  const viewers = await createRole(getAppDb(), { name: 'Vessel viewers', tab_permissions: ['/logistics/vessel-status'] }, 'test');
+  const finance = await createRole(getAppDb(), { name: 'Finance', permissions: ['finance'] }, 'test');
   const insert = db.prepare(`INSERT INTO users
     (username, email, hub_sub, password, role_id, is_admin, is_approved, permissions, tab_permissions, auth_version)
     VALUES (?, ?, ?, NULL, ?, ?, ?, '[]', '[]', 1)`);
@@ -43,7 +43,7 @@ test('admins add, edit and delete users; the recovery account and their own admi
   const base = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    stopUserActivity();
+    await stopUserActivity();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true });
   });
@@ -59,7 +59,7 @@ test('admins add, edit and delete users; the recovery account and their own admi
   assert.equal(row(delegate).is_admin, 1);
   assert.equal(row(delegate).auth_version, 2);
   assert.equal((await fetch(`${base}/protected`, { headers: { authorization: `Bearer ${pendingToken}` } })).status, 401);
-  initDb();
+  await initDb();
   assert.equal(row(delegate).is_admin, 1, 'the role survives a restart');
 
   // Any admin manages users, including other admins...
@@ -115,7 +115,7 @@ test('admins add, edit and delete users; the recovery account and their own admi
   assert.equal(row(delegate).is_admin, 0);
   assert.equal((await fetch(`${base}/protected`, { headers: { authorization: `Bearer ${delegateToken}` } })).status, 401);
   assert.equal((await request(delegate, 'GET', '/users')).status, 403);
-  initDb();
+  await initDb();
   assert.equal(row(delegate).is_admin, 0);
   assert.equal(row(owner).role_id, adminRole, 'the recovery account keeps the Administrator role');
 });

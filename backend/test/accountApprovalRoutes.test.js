@@ -13,14 +13,14 @@ test('pending sessions are rejected and an admin approves a user by giving them 
 
   const express = require('express');
   const jwt = require('jsonwebtoken');
-  const { initDb, getDb } = require('../db/database');
+  const { getAppDb, initDb, getDb } = require('../db/database');
   const { jwtSecret } = require('../config/config');
   const { requireAuth } = require('../middleware/auth');
   const usersRoutes = require('../routes/users');
   const { createRole } = require('../services/roles');
   const { stopUserActivity } = require('../services/userActivity');
 
-  initDb();
+  await initDb();
   const db = getDb();
   const insert = db.prepare(`
     INSERT INTO users (
@@ -34,7 +34,7 @@ test('pending sessions are rejected and an admin approves a user by giving them 
   const pendingId = Number(insert.run(
     'Pending User', 'pending@kpn-corp.com', 0, 0, '[]', '[]',
   ).lastInsertRowid);
-  const viewers = createRole(db, { name: 'Vessel viewers', tab_permissions: ['/logistics/vessel-status'] }, 'test');
+  const viewers = await createRole(getAppDb(), { name: 'Vessel viewers', tab_permissions: ['/logistics/vessel-status'] }, 'test');
 
   const tokenFor = id => jwt.sign({ id, auth_version: 1, jti: `test-${id}` }, jwtSecret, { expiresIn: '5m' });
   const app = express();
@@ -46,7 +46,7 @@ test('pending sessions are rejected and an admin approves a user by giving them 
 
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    stopUserActivity();
+    await stopUserActivity();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true });
   });
@@ -75,7 +75,7 @@ test('pending sessions are rejected and an admin approves a user by giving them 
   assert.deepEqual(JSON.parse(approved.tab_permissions), ['/logistics/vessel-status']);
   assert.equal(approved.auth_version, 2);
 
-  initDb();
+  await initDb();
   const afterRestart = db.prepare('SELECT role_id, permissions, tab_permissions FROM users WHERE id = ?').get(pendingId);
   assert.equal(afterRestart.role_id, viewers.id);
   assert.deepEqual(JSON.parse(afterRestart.permissions), []);
@@ -89,8 +89,8 @@ test('pending sessions are rejected and an admin approves a user by giving them 
     body: JSON.stringify({ email: 'matthew.chiu@kpn-corp.com', username: 'Matthew', ...body }),
   });
   assert.equal((await add({ role_id: viewers.id, is_approved: true })).status, 400);
-  assert.equal((await add({ role_id: administratorRoleId(db), is_approved: false })).status, 400);
-  assert.equal((await add({ role_id: administratorRoleId(db), is_approved: true })).status, 201);
+  assert.equal((await add({ role_id: await administratorRoleId(getAppDb()), is_approved: false })).status, 400);
+  assert.equal((await add({ role_id: await administratorRoleId(getAppDb()), is_approved: true })).status, 201);
   const recovery = db.prepare("SELECT is_admin, is_approved FROM users WHERE email = 'matthew.chiu@kpn-corp.com'").get();
   assert.deepEqual({ ...recovery }, { is_admin: 1, is_approved: 1 });
 });

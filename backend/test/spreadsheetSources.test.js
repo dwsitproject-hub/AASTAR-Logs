@@ -10,7 +10,7 @@ const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-spreadsheet-sources
 process.env.DB_PATH = path.join(directory, 'erp.db');
 process.env.DATA_DATABASE_DIR = path.join(directory, 'databases');
 
-const { getDb, initDb } = require('../db/database');
+const { getAppDb, getDb, initDb } = require('../db/database');
 const { DATA_DATABASES, SPREADSHEETS } = require('../config/dataSources');
 const {
   applySpreadsheetSources,
@@ -41,13 +41,13 @@ test.after(() => {
 });
 
 test('the spreadsheet list is seeded once from the code defaults and drives the data sources', async () => {
-  initDb();
+  await initDb();
   const db = getDb();
-  initSpreadsheetSources(db);
-  initSpreadsheetSources(db);
+  await initSpreadsheetSources(getAppDb());
+  await initSpreadsheetSources(getAppDb());
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM spreadsheet_sources').get().n, SPREADSHEETS.length);
 
-  const listed = listSpreadsheetSources(db);
+  const listed = await listSpreadsheetSources(getAppDb());
   const palm = listed.spreadsheets.find(sheet => sheet.key === 'AASTAR_SALES');
   assert.equal(palm.sheetId, SPREADSHEETS[0].productionSheetId);
   assert.equal(palm.access, 'read-write');
@@ -71,7 +71,7 @@ test('a change is validated against the real spreadsheet, recorded, and applied 
   await assert.rejects(checkSpreadsheetSource('AASTAR_SALES', { sheetId: COPY_ID, serviceAccountEmail: ACCOUNT }, fakeGoogle({ fail: 'The caller does not have permission' })), error => error.code === 'SPREADSHEET_UNREACHABLE' && error.message.includes(ACCOUNT));
   await assert.rejects(checkSpreadsheetSource('AASTAR_SALES', { sheetId: COPY_ID, serviceAccountEmail: ACCOUNT }, fakeGoogle({ tabs: ['AASTAR SALES'] })), error => error.code === 'TABS_MISSING' && error.result.missingTabs.includes('Vessel Links'));
 
-  const { spreadsheet } = await updateSpreadsheetSource(db, 'AASTAR_SALES', {
+  const { spreadsheet } = await updateSpreadsheetSource(getAppDb(), 'AASTAR_SALES', {
     sheetId: `https://docs.google.com/spreadsheets/d/${COPY_ID}/edit`,
     serviceAccountEmail: ACCOUNT,
     enabled: true,
@@ -84,7 +84,7 @@ test('a change is validated against the real spreadsheet, recorded, and applied 
     assert.equal(definition.serviceAccountEmail, ACCOUNT);
   }
 
-  const off = await updateSpreadsheetSource(db, 'AASTAR_SALES', { enabled: false }, 'admin@example.com', fakeGoogle());
+  const off = await updateSpreadsheetSource(getAppDb(), 'AASTAR_SALES', { enabled: false }, 'admin@example.com', fakeGoogle());
   assert.equal(off.spreadsheet.enabled, false);
   assert.equal(off.spreadsheet.sheetId, COPY_ID, 'switching off keeps the spreadsheet for later');
   assert.equal(DATA_DATABASES.find(item => item.name === 'DB1').sheetId, '');
@@ -98,13 +98,13 @@ test('a copies-only stack refuses and never syncs a production spreadsheet', asy
       checkSpreadsheetSource('STOCK', { sheetId: SPREADSHEETS.find(sheet => sheet.key === 'STOCK').productionSheetId, serviceAccountEmail: ACCOUNT }, fakeGoogle()),
       error => error.code === 'PRODUCTION_SHEET_BLOCKED',
     );
-    applySpreadsheetSources(db);
+    await applySpreadsheetSources(getAppDb());
     assert.equal(DATA_DATABASES.find(item => item.name === 'DB9').sheetId, '', 'the seeded production ID is not synced');
-    const stock = listSpreadsheetSources(db).spreadsheets.find(sheet => sheet.key === 'STOCK');
+    const stock = (await listSpreadsheetSources(getAppDb())).spreadsheets.find(sheet => sheet.key === 'STOCK');
     assert.equal(stock.blockedByCopiesOnly, true);
     assert.equal(stock.syncing, false);
   } finally {
     delete process.env.SHEETS_COPIES_ONLY;
-    applySpreadsheetSources(db);
+    await applySpreadsheetSources(getAppDb());
   }
 });

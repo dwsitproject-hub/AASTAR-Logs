@@ -34,14 +34,14 @@ test('WebSocket rejects hostile origins and accepts an authenticated same-origin
 
   const jwt = require('jsonwebtoken');
   const { WebSocket } = require('ws');
-  const { initDb, getDb } = require('../db/database');
+  const { getAppDb, initDb, getDb } = require('../db/database');
   const { jwtSecret } = require('../config/config');
   const { attachRealtime, closeRealtime } = require('../services/realtime');
   const { SESSION_COOKIE_NAME } = require('../services/sessionCookie');
   const { getLoginSecurityStore } = require('../services/loginSecurity');
   const { stopUserActivity } = require('../services/userActivity');
 
-  initDb();
+  await initDb();
   const db = getDb();
   const inserted = db.prepare(`
     INSERT INTO users (
@@ -66,7 +66,7 @@ test('WebSocket rejects hostile origins and accepts an authenticated same-origin
     closeRealtime();
     await new Promise(resolve => server.close(resolve));
     getLoginSecurityStore().close();
-    stopUserActivity();
+    await stopUserActivity();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true });
   });

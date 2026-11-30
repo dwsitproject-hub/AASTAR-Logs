@@ -93,7 +93,7 @@ share an RDS database or a service account.
 | Phase | Scope | Effort | Staging | Production |
 |---|---|---|---|---|
 | **0. Protect now** | Encrypted off-server backups on the NAS | ½ day | week 49 | week 49 |
-| **1. Data that exists only in SQLite** | C-2, C-6, C-8, C-9 | 6–8 days | week 51 | week 2 (2027), one evening |
+| **1. Data that exists only in SQLite** | C-2, C-6, C-8, C-9 — code built 30 Nov, on SIT | 6–8 days | week 51 | week 2 (2027), one evening |
 | **2. Sheets copies and links** | C-3, C-4, C-5, migration 0004 | 5–7 days | week 3 | week 4, one evening |
 | **3. Ready for two nodes** | Job leader, write outbox, realtime fan-out | 4–6 days | week 5 + HA tests | joins topology v3 |
 
@@ -112,34 +112,32 @@ Exit: last night's backup is on the NAS, encrypted, and a decrypted copy opens. 
 
 ### Phase 1. Accounts, roles, Sheets Config, IP security, activity log → PostgreSQL
 
-**Code (on `SIT`):**
+**Code — built 30 Nov 2026 on `SIT` (not yet released):**
 
-1. `backend/db/pg/` — pool (`DATABASE_URL`, `max` 10, statement timeout 15 s, TLS from the URL), `withTransaction`,
-   and repositories `users`, `roles`, `spreadsheetSources`, `loginSecurity`, `activity`. SQL stays in the
-   repositories.
-2. Move the callers to `async`: `db/database.js` (users, roles, start-up migrations), `services/sessionAuth.js`,
-   `googleAccountAccess.js`, `hubSso.js`, `roles.js`, `spreadsheetSources.js`, `loginSecurity.js`,
-   `userActivity.js`, `routes/auth.js`, `routes/users.js`. The SQLite start-up migrations in `database.js`
-   (navigation renames and the like) become numbered SQL migrations.
-3. C-6: `audit.ensure_month_partitions` once a day; retention by dropping old partitions.
-4. C-9: `/api/ready` checks `SELECT 1` and the pool; `/api/health` stays as it is.
-5. C-8: `backend/scripts/migrate-sqlite-to-postgres.js`
-   - reads the three files read-only; copies only the tables marked "copy" in §2, in one transaction per schema;
-   - keeps ids and timestamps (resets the sequences after);
-   - `--dry-run` copies into a transaction and rolls it back; `--verify` compares row counts and a per-table
-     checksum (ordered key + updated column hash) and exits non-zero on any difference;
-   - refuses to run when the target tables are not empty, unless `--replace`.
-6. Tests: the backend suite runs against `postgres:18` in CI (already in `ci.yml`), plus copy-script tests with a
-   fixture of each SQLite file.
+| Piece | Where | What it does |
+|---|---|---|
+| One SQL interface, two engines | `backend/db/sql.js` | `get` / `all` / `run` / `tx` over SQLite or PostgreSQL. Statements are written once in portable SQL; rows come back in the same shape from both (booleans 1/0, JSON as text, ISO times). On SQLite a transaction holds other callers until it ends |
+| The switch | `backend/db/pg/pool.js`, `db/database.js` (`getAppDb`) | `DATABASE_URL` set → PostgreSQL (pool of 10, 15 s statement timeout, `search_path` app, security, audit; password in `DATABASE_PASSWORD`). Not set → the SQLite files exactly as today |
+| Callers, now async | `db/database.js`, `services/{roles,spreadsheetSources,sessionAuth,googleAccountAccess,hubSso,localDevLogin,loginSecurity,userActivity,realtime}.js`, `routes/{auth,users,roles,spreadsheetSources}.js`, `middleware/auth.js`, `server.js`, `scripts/seed-admin.js` | Every read and write of accounts, roles, Sheets Config, IP security and activity goes through the interface. A store failure during a session check answers 503, never a sign-out |
+| Start-up | `db/database.js` | SQLite: tables and the old one-time conversions, as before. PostgreSQL: refuses to start without the migrated schema. Both: the recovery account and the Administrator role are enforced on every start |
+| Schema alignment | `db/migrations/0004_phase1_store_alignment.sql` | Activity log IP columns become text (the log keeps `Unknown`), `changed_fields` text, the admin-implies-approved check dropped, partitions creatable by the app account |
+| Readiness | `server.js` `/api/ready` | Checks the active store and reports `store: postgres` or `sqlite` |
+| The copy (C-8) | `backend/scripts/migrate-sqlite-to-postgres.js` | Copies the "copy" tables of §2 in one transaction with ids kept and sequences reset, then compares every table row by row (count + checksum of a canonical form). `--dry-run` rolls back; `--verify-only` changes nothing; refuses non-empty targets unless `--replace`; exit code 0 only when all match |
+| Tests | `backend/test/` | 152 tests with PostgreSQL, 131 without (the PostgreSQL ones skip): the SQL layer and store tests run on SQLite and on PostgreSQL 18; `postgresPhase1.test.js` fills the SQLite files through the app, copies, verifies, then runs sign-in, roles, the users route, Hub linking, Sheets Config, IP security and the activity log on PostgreSQL |
+
+What stays in `erp.db` during phase 1: the Sheets cache, the legacy Sheets config table and the Apps Script test
+tables. They move (or go) in phase 2. Still open in phase 1: the daily `ensure_month_partitions` call (C-6; until
+then rows land in the default partition, which works) and turning the SQLite start-up conversions into numbered
+migrations (only needed for a database that has never run on SQLite).
 
 **Staging:**
 
 | Step | What |
 |---|---|
-| S1.1 | `deploy.sh` with the phase-1 code still on SQLite (no `DATABASE_URL`): proves nothing changed |
-| S1.2 | `backup.sh`, then stop the backend, run the copy with `--verify`, set `DATABASE_URL` (app account), start |
-| S1.3 | Test: Hub sign-in, local admin sign-in, user approval, role edit and its effect after re-login, Sheets Config edit and history, IP block and unblock, activity report page; restart the container and repeat sign-in |
-| S1.4 | Rollback drill: remove `DATABASE_URL`, restart on SQLite, confirm it works; then go forward again |
+| S1.1 | Release the phase-1 code with `deploy.sh`, `DATABASE_URL` still commented: proves nothing changed on SQLite |
+| S1.2 | `backup.sh`; `docker compose stop backend`; `docker compose run --rm --no-deps backend node scripts/migrate-sqlite-to-postgres.js --dry-run` (expect `OK - dry run`), then the same without `--dry-run`; uncomment `DATABASE_URL` and `DATABASE_PASSWORD` in `.env.staging`; `docker compose up -d --force-recreate backend` |
+| S1.3 | Test: Hub sign-in, local admin sign-in, user approval, role edit and its effect after re-login, Sheets Config edit and history, IP block and unblock, activity report page; restart the container and repeat sign-in. `/api/ready` shows `"store":"postgres"` |
+| S1.4 | Rollback drill: comment `DATABASE_URL` out, recreate, confirm it runs on SQLite; then go forward again with `--replace` |
 
 **Production (one evening, announced; 15–30 minutes):**
 
@@ -147,13 +145,13 @@ Exit: last night's backup is on the NAS, encrypted, and a decrypted copy opens. 
 |---|---|
 | P1.1 | Release the phase-1 tag **without** `DATABASE_URL`, a week before: same behaviour on SQLite, code risk separated from data risk |
 | P1.2 | Measure the data (§2) |
-| P1.3 | Dry run in production: `migrate-sqlite-to-postgres.js --dry-run --verify` from the running container against `astar_erp`. Nothing is kept; it proves the real data copies |
-| P1.4 | Window: maintenance notice → `backup.sh` (and its off-server copy) → `dc.sh be stop` → copy with `--verify` → add `DATABASE_URL` to `secrets.production.env` → `dc.sh be up -d --force-recreate` → `/api/ready` 200 |
+| P1.3 | Dry run in production while the app runs: `dc.sh be run --rm --no-deps backend node scripts/migrate-sqlite-to-postgres.js --dry-run`. Nothing is kept; it proves the real data copies |
+| P1.4 | Window: maintenance notice → `backup.sh` + `backup-offsite.sh` → `dc.sh be stop` → the copy without `--dry-run` (must end `OK - copied and committed`) → uncomment `DATABASE_URL` in `production.env`, add `DATABASE_PASSWORD` to `secrets.production.env` → `dc.sh be up -d --force-recreate` → `/api/ready` shows `"store":"postgres"` |
 | P1.5 | Smoke test: sign in through the Hub, open a page per department, approve a test user, check Admin → Activity shows the copied history |
-| P1.6 | Rollback, any time in the first 7 days: remove `DATABASE_URL`, recreate. Changes made after the cut-over (new users, role edits, activity) are not in SQLite; re-enter them by hand. Owner: IT |
+| P1.6 | Rollback, any time in the first 7 days: comment `DATABASE_URL` out, recreate. Changes made after the cut-over (new users, role edits, activity) are not in SQLite; re-enter them by hand. Owner: IT |
 
-Exit: no reads or writes to `erp.db`, `login_security.db` or `user_activity.db` for 7 days (`ls -l --time-style=full-iso`
-on the volume); then they are archived off-server and deleted from the volume.
+Exit: no reads or writes to `login_security.db` and `user_activity.db`, and none to the account tables of `erp.db`, for
+7 days; then those files are archived off-server. `erp.db` itself stays until phase 2 (Sheets cache, legacy tables).
 
 ### Phase 2. Sheets copies and vessel links → PostgreSQL
 
