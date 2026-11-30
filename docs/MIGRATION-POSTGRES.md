@@ -94,7 +94,7 @@ share an RDS database or a service account.
 |---|---|---|---|---|
 | **0. Protect now** | Encrypted off-server backups on the NAS | ½ day | week 49 | week 49 |
 | **1. Data that exists only in SQLite** | C-2, C-6, C-8, C-9 — code built 30 Nov, on SIT | 6–8 days | week 51 | week 2 (2027), one evening |
-| **2. Sheets copies and links** | C-3, C-4, C-5, migration 0004 | 5–7 days | week 3 | week 4, one evening |
+| **2. Sheets copies (shared copy + local cache)** | Migration 0005, mirror store, sync lock — built 30 Nov, on SIT | 3–4 days | after phase 1 | with or after phase 1 |
 | **3. Ready for two nodes** | Job leader, write outbox, realtime fan-out | 4–6 days | week 5 + HA tests | joins topology v3 |
 
 Sizes assume one developer. Weeks are ISO weeks (week 49 = 30 Nov–6 Dec 2026). Business freeze dates around year end
@@ -153,25 +153,53 @@ migrations (only needed for a database that has never run on SQLite).
 Exit: no reads or writes to `login_security.db` and `user_activity.db`, and none to the account tables of `erp.db`, for
 7 days; then those files are archived off-server. `erp.db` itself stays until phase 2 (Sheets cache, legacy tables).
 
-### Phase 2. Sheets copies and vessel links → PostgreSQL
+### Phase 2. Sheets copies → PostgreSQL (shared copy, local read cache)
 
-1. C-3: the sync writes each range into `mirror.*` staging tables and swaps them in one transaction; it bumps
-   `mirror.database_meta.version`.
-2. C-4: dashboard caches key on that version instead of SQLite file signatures; every node sees the same version.
-3. C-5: `links.*` rebuilt in PostgreSQL after the sync; `master_matching` and `shpt_file` move to a migration 0004.
-4. Compare: for one frozen sheet snapshot, every dashboard endpoint returns the same JSON on SQLite and PostgreSQL
-   (a script that calls both and diffs).
-5. Staging, then production. No data copy: the first sync fills the tables. The window is the first full sync
-   (minutes; measure it on staging). Rollback: start the previous tag; the SQLite copies are rebuilt by its sync.
+**Design, decided 30 Nov 2026:** PostgreSQL holds the shared copy of every spreadsheet; each backend node keeps a
+local read cache of it. The ~6,000 lines of page logic (Vessel Status, Live Vessels, Weekly Ops, Contract Dashboard,
+Export Summary, Vessel Matching, Stock Summary and the others) keep reading SQLite files and do not change. The
+alternative, rewriting every page to query PostgreSQL (the original C-3 to C-5), was judged 3–4 weeks and high risk
+for the same HA result.
 
-Exit: the backend starts on an empty volume and is fully working after its first sync. `DB_PATH` and the volume are
-removed from the compose files.
+```
+Google Sheets ──(lock holder only)──▶ local copy DBn.db ──publish──▶ PostgreSQL mirror."dbn__<table>" + mirror.snapshots (version)
+                                                                          │
+                                       every node: version changed ──load─┘──▶ its own DBn.db ──▶ pages (unchanged)
+```
+
+**Built 30 Nov 2026 on `SIT`:**
+
+| Piece | Where | What it does |
+|---|---|---|
+| Registry | `db/migrations/0005_mirror_snapshots.sql` | `mirror.snapshots` (one row per copy: version, source hash, table and column map, `_database_meta`) and `mirror.sync_state` (the syncing node's per-copy outcome and last good sync). The unused example tables of 0001 are dropped |
+| Publish / load | `services/mirrorStore.js` | Publish: the copy's tables replaced in `mirror` (all text columns, an ordinal keeps the row order, names over 63 characters shortened with a hash) and the version moved on, in one transaction; readable by `astar_erp_read` for reporting. Load: one consistent read, rebuilt into exactly the SQLite tables the sync builds, swapped in |
+| Sync lock | `services/mirrorStore.js` `SyncLock` | A PostgreSQL advisory lock on its own connection: its holder is the only node that reads (and writes) Google Sheets; if that node or its connection goes, another node takes over within seconds |
+| The sync | `services/bulkDataSync.js` | With `DATABASE_URL`: every 5 s the lock holder syncs (every 15 s, re-reading Sheets Config first, so a change saved on any node applies) and publishes what changed; every other node loads new versions, rebuilds the vessel links and refreshes open pages. Without `DATABASE_URL`: exactly as before |
+| Start-up | `server.js` | With `DATABASE_URL`, the local copies are filled from PostgreSQL before the first request: a node with an empty volume serves data at once and never reads Google for it. `/api/ready` reports `sheetsSync: syncing / following` |
+| Tests | `test/mirrorStore.test.js` | Every layout (side-by-side, separate, raw grid) built by the sync's own code, published, loaded back and compared table by table; versions; the read role; the lock and its hand-over; an empty node filling itself and following new versions |
+
+**Proved on 30 Nov with real data** (two backend processes, one PostgreSQL 18, the staging copies of the Vessel,
+Stock and TPG spreadsheets): node A took the lock and published 10 copies; node B started with an empty folder,
+loaded all 10 before serving, and its copies were identical to A's table by table (DB6: 13,692 rows, 3 MB). Stopping
+A, node B took over the lock and synced from Google itself within 12 seconds.
+
+What stays local: the copies themselves (a cache, rebuilt from PostgreSQL), the vessel link graph (rebuilt from the
+copies on each node), and, until they are removed, the unused legacy Sheets cache and Apps Script test tables in
+`erp.db`. The master-matching, SHPT and cash-flow routes are not mounted by the server and are out of scope.
+
+**Rolling it out:** nothing to switch on. It is active wherever `DATABASE_URL` is set (phase 1), from the release that
+carries migration 0005. Staging: `./deploy.sh`, then check `/api/ready` shows `"sheetsSync":"syncing"` and the
+`mirror.snapshots` rows appear. Production: the same, after its phase-1 cut-over. Rollback: the previous release
+(the local copies are rebuilt by its own sync).
+
+Exit: a backend with an empty volume and `DATABASE_URL` serves every page after loading the shared copies; with two
+nodes, one shows `syncing` and the other `following`, and stopping the syncing node moves the role.
 
 ### Phase 3. Ready for two backend nodes (topology v3)
 
 | Item | Today | Change |
 |---|---|---|
-| Sheets sync (`bulkDataSync.js`) | timer on every process | runs on the leader only (advisory lock); followers read `mirror.*` |
+| Sheets sync (`bulkDataSync.js`) | **done in phase 2**: one syncing node (advisory lock), the others load the shared copies | — |
 | Sheets cache refresh and persist (`sheetsCache.js`) | two timers | leader only |
 | Sheets write queue (`writeQueue.js`) | in memory, flushed every few seconds | `app.sheet_write_outbox` table; any node inserts, the leader flushes; survives restarts |
 | Activity flush and report (`userActivity.js`) | two timers, e-mail | flush per node (inserts); report on the leader only |

@@ -8,6 +8,8 @@ const Database = require('better-sqlite3');
 const { DATA_DATABASES, BULK_SYNC_INTERVAL_MS } = require('../config/dataSources');
 const { LINK_DB_PATH, rebuildVesselLinks } = require('./vesselLinks');
 const { broadcastDataUpdated } = require('./realtime');
+const { poolConfig, postgresEnabled } = require('../db/pg/pool');
+const mirrorStore = require('./mirrorStore');
 
 const DATA_DIR = process.env.DATA_DATABASE_DIR || path.join(__dirname, '../data/databases');
 const GOOGLE_REQUEST_TIMEOUT_MS = Math.max(
@@ -21,6 +23,94 @@ const VESSEL_LINK_DATABASES = new Set(['DB1', 'DB2', 'DB3', 'DB4', 'DB5', 'DB6',
 const databaseSyncState = new Map();
 let timer = null;
 let running = false;
+
+// Migration phase 2: with DATABASE_URL, the copies are shared through PostgreSQL
+// (services/mirrorStore.js). Only the holder of the sync lock reads Google; every other
+// node loads the published copies. Without DATABASE_URL this node syncs on its own, as before.
+const STORE_POLL_INTERVAL_MS = Math.max(1000, Number(process.env.MIRROR_POLL_INTERVAL_MS) || 5000);
+const loadedVersions = new Map();
+let syncLock = null;
+let ticking = false;
+let lastLeaderRun = 0;
+
+function appStore() {
+  return require('../db/database').getAppDb();
+}
+
+function getSyncLock() {
+  if (!syncLock) syncLock = new mirrorStore.SyncLock(poolConfig());
+  return syncLock;
+}
+
+async function isSyncingNode() {
+  return !postgresEnabled() || getSyncLock().tryAcquire();
+}
+
+// After copies changed (synced here or loaded from PostgreSQL): the vessel links are
+// rebuilt from them and open pages are told to refresh.
+function afterDatabasesChanged(changedDatabases, source) {
+  let vesselLinks = { unchanged: true, path: LINK_DB_PATH };
+  // Without all its sources (a spreadsheet switched off) the link graph is not rebuilt,
+  // exactly as the sync itself skips it.
+  const missingSources = [...VESSEL_LINK_DATABASES].filter(name => !fs.existsSync(dbPath(name)));
+  if (missingSources.length) {
+    vesselLinks = { skipped: true, reason: 'One or more link source databases are unavailable', sources: missingSources };
+  } else if (changedDatabases.some(name => VESSEL_LINK_DATABASES.has(name)) || !fs.existsSync(LINK_DB_PATH)) {
+    try {
+      vesselLinks = rebuildVesselLinks();
+    } catch (err) {
+      vesselLinks = { error: err.message };
+      console.error('Vessel link rebuild failed:', err.message);
+    }
+  }
+  if (changedDatabases.length) {
+    broadcastDataUpdated({ resource: 'bulk-databases', databases: changedDatabases, source });
+  }
+  return vesselLinks;
+}
+
+// Loads every copy whose published version this node does not have yet.
+async function followPublishedCopies() {
+  const x = appStore();
+  const versions = await mirrorStore.snapshotVersions(x);
+  const changed = [];
+  for (const [name, version] of versions) {
+    if (loadedVersions.get(name) === version && fs.existsSync(dbPath(name))) continue;
+    const loaded = await mirrorStore.loadDatabase(x, name, dbPath(name));
+    if (loaded === null) continue;
+    loadedVersions.set(name, loaded);
+    lastHashes.delete(name);
+    changed.push(name);
+  }
+  const state = await mirrorStore.readSyncState(x);
+  if (state) {
+    for (const [name, value] of Object.entries(state.databases)) databaseSyncState.set(name, value);
+    if (state.lastSuccessAt) syncStatus.lastSuccessAt = state.lastSuccessAt;
+  }
+  if (changed.length) afterDatabasesChanged(changed, 'shared-copy');
+  return changed;
+}
+
+// Publishes the copies PostgreSQL does not hold in this exact version (syncing node only).
+async function publishCopies(results) {
+  const x = appStore();
+  const published = new Map((await x.all('SELECT database_name, source_hash FROM mirror.snapshots'))
+    .map(row => [row.database_name, row.source_hash]));
+  for (const result of results) {
+    if (result.unavailable || !result.name) continue;
+    const file = dbPath(result.name);
+    if (!fs.existsSync(file)) continue;
+    if (result.unchanged && published.get(result.name) === readExistingHash(result.name)) continue;
+    try {
+      const outcome = await mirrorStore.publishDatabase(x, result.name, file);
+      loadedVersions.set(result.name, outcome.version);
+      result.published = outcome.version;
+    } catch (err) {
+      result.publishError = err.message;
+      console.error(`Publishing ${result.name} to PostgreSQL failed:`, err.message);
+    }
+  }
+}
 
 function normalize(value) {
   return value == null ? '' : String(value).trim();
@@ -463,8 +553,12 @@ function readExistingHash(name) {
 
 async function refreshBulkDatabases() {
   if (running) return { skipped: true, reason: 'sync already running' };
+  // With PostgreSQL only the syncing node reads Google; the others load what it publishes.
+  if (!await isSyncingNode()) return { skipped: true, reason: 'another node syncs the spreadsheets' };
   running = true;
   try {
+    // Sheets Config may have been changed through another node.
+    if (postgresEnabled()) await require('./spreadsheetSources').applySpreadsheetSources(appStore());
     loadCredentials();
     const groups = new Map();
     for (const definition of DATA_DATABASES) {
@@ -548,28 +642,18 @@ async function refreshBulkDatabases() {
       }
     }
 
+    if (postgresEnabled()) await publishCopies(results);
+
     const unavailableLinkSources = results.filter(result => VESSEL_LINK_DATABASES.has(result.name) && result.unavailable);
-    const linkSourceChanged = results.some(result => VESSEL_LINK_DATABASES.has(result.name) && !result.unavailable && !result.unchanged);
-    let vesselLinks = { unchanged: true, path: LINK_DB_PATH };
-    if (unavailableLinkSources.length) {
-      vesselLinks = { skipped: true, reason: 'One or more link source databases are unavailable', sources: unavailableLinkSources.map(result => result.name) };
-    } else if (linkSourceChanged || !fs.existsSync(LINK_DB_PATH)) {
-      try {
-        vesselLinks = rebuildVesselLinks();
-      } catch (err) {
-        vesselLinks = { error: err.message };
-        console.error('Vessel link rebuild failed:', err.message);
-      }
-    }
     const changedDatabases = results
       .filter(result => !result.unchanged && !result.unavailable && result.name)
       .map(result => result.name);
-    if (changedDatabases.length) {
-      broadcastDataUpdated({
-        resource: 'bulk-databases',
-        databases: changedDatabases,
-        source: 'google-sheets',
-      });
+    let vesselLinks;
+    if (unavailableLinkSources.length) {
+      vesselLinks = { skipped: true, reason: 'One or more link source databases are unavailable', sources: unavailableLinkSources.map(result => result.name) };
+      if (changedDatabases.length) broadcastDataUpdated({ resource: 'bulk-databases', databases: changedDatabases, source: 'google-sheets' });
+    } else {
+      vesselLinks = afterDatabasesChanged(changedDatabases, 'google-sheets');
     }
     const syncedAt = new Date().toISOString();
     for (const result of results) {
@@ -1098,36 +1182,93 @@ async function deleteSourceRow(definition, row1Based) {
 
 const syncStatus = { lastSuccessAt: 0, lastFailureAt: 0, lastFailureCount: 0, lastError: '' };
 
+// One sync from Google (syncing node), recorded for /api/ready and Admin -> Sheets Config.
+async function runSync() {
+  try {
+    const result = await refreshBulkDatabases();
+    if (result.skipped) return result;
+    if (result.failures?.length) {
+      result.failures.forEach(failure => console.error(`Bulk fetch failed for ${failure.email} on ${failure.sheetId}: ${failure.error}`));
+      syncStatus.lastFailureAt = Date.now();
+    }
+    syncStatus.lastFailureCount = result.failures?.length || 0;
+    if (result.groups && syncStatus.lastFailureCount < result.groups) syncStatus.lastSuccessAt = Date.now();
+    if (postgresEnabled()) {
+      await mirrorStore.writeSyncState(appStore(), { databases: databaseSyncStates(), lastSuccessAt: syncStatus.lastSuccessAt })
+        .catch(err => console.error('Sync state not shared:', err.message));
+    }
+    return result;
+  } catch (err) {
+    syncStatus.lastFailureAt = Date.now();
+    syncStatus.lastError = err.message;
+    console.error('Bulk data sync failed:', err.message);
+    return { error: err.message };
+  }
+}
+
+// PostgreSQL: every few seconds, the syncing node syncs (at the sync interval) and the
+// others load what it published. A node that loses the lock carries on as a follower.
+async function tick() {
+  if (ticking) return;
+  ticking = true;
+  try {
+    if (await getSyncLock().tryAcquire()) {
+      if (Date.now() - lastLeaderRun >= BULK_SYNC_INTERVAL_MS) {
+        lastLeaderRun = Date.now();
+        await runSync();
+      }
+    } else {
+      await followPublishedCopies();
+    }
+  } catch (err) {
+    console.error('Shared copy update failed:', err.message);
+  } finally {
+    ticking = false;
+  }
+}
+
+// Start-up with PostgreSQL: fill the local copies from PostgreSQL before serving, so a
+// node with an empty volume has data at once (and never reads Google for it).
+async function loadPublishedCopies() {
+  if (!postgresEnabled()) return [];
+  try {
+    const loaded = await followPublishedCopies();
+    if (loaded.length) console.log(`Loaded ${loaded.length} shared copies from PostgreSQL`);
+    return loaded;
+  } catch (err) {
+    console.error('Loading the shared copies failed:', err.message);
+    return [];
+  }
+}
+
 function startBulkDataSync() {
   if (timer) return;
-  const run = () => refreshBulkDatabases()
-    .then(result => {
-      if (result.skipped) return;
-      if (result.failures?.length) {
-        result.failures.forEach(failure => console.error(`Bulk fetch failed for ${failure.email} on ${failure.sheetId}: ${failure.error}`));
-        syncStatus.lastFailureAt = Date.now();
-      }
-      syncStatus.lastFailureCount = result.failures?.length || 0;
-      if (result.groups && syncStatus.lastFailureCount < result.groups) syncStatus.lastSuccessAt = Date.now();
-    })
-    .catch(err => {
-      syncStatus.lastFailureAt = Date.now();
-      syncStatus.lastError = err.message;
-      console.error('Bulk data sync failed:', err.message);
-    });
-  run();
-  timer = setInterval(run, BULK_SYNC_INTERVAL_MS);
+  if (postgresEnabled()) {
+    tick();
+    timer = setInterval(tick, STORE_POLL_INTERVAL_MS);
+    console.log(`Bulk data sync started through PostgreSQL (sync every ${BULK_SYNC_INTERVAL_MS / 1000}s on the lock holder, shared copies checked every ${STORE_POLL_INTERVAL_MS / 1000}s, ${DATA_DATABASES.length} databases)`);
+    return;
+  }
+  runSync();
+  timer = setInterval(runSync, BULK_SYNC_INTERVAL_MS);
   console.log(`Bulk data sync started (every ${BULK_SYNC_INTERVAL_MS / 1000}s, ${DATA_DATABASES.length} databases)`);
 }
 
-function stopBulkDataSync() {
+async function stopBulkDataSync() {
   if (timer) clearInterval(timer);
   timer = null;
+  if (syncLock) await syncLock.release();
+  syncLock = null;
+}
+
+function syncRole() {
+  if (!postgresEnabled()) return 'standalone';
+  return syncLock?.held ? 'syncing' : 'following';
 }
 
 // For the readiness probe: is a sync running, and how fresh is the mirror?
 function bulkSyncStatus() {
-  return { ...syncStatus, running, intervalMs: BULK_SYNC_INTERVAL_MS };
+  return { ...syncStatus, running, intervalMs: BULK_SYNC_INTERVAL_MS, role: syncRole() };
 }
 
 function databaseSyncStates() {
@@ -1181,10 +1322,15 @@ module.exports = {
   deleteSourceRow,
   startBulkDataSync,
   stopBulkDataSync,
+  loadPublishedCopies,
+  followPublishedCopies,
   bulkSyncStatus,
   databaseSyncStates,
   forgetDatabaseSyncState,
   availableServiceAccounts,
   inspectSpreadsheet,
   dbPath,
+  // For tests: builds a copy exactly as a sync does.
+  _writeDatabase: writeDatabase,
+  _sourceKey: sourceKey,
 };

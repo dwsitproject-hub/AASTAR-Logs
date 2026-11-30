@@ -17,7 +17,7 @@ const rolesRoutes = require('./routes/roles');
 const { initSpreadsheetSources } = require('./services/spreadsheetSources');
 const vesselSlotsRoutes = require('./routes/vesselSlots');
 const appsScriptTestRoutes = require('./routes/appsScriptTest');
-const { bulkSyncStatus, startBulkDataSync, stopBulkDataSync } = require('./services/bulkDataSync');
+const { bulkSyncStatus, loadPublishedCopies, startBulkDataSync, stopBulkDataSync } = require('./services/bulkDataSync');
 const { preloadDashboards } = require('./services/dashboardPreload');
 const { attachRealtime, closeRealtime } = require('./services/realtime');
 const { sheetMutationStats } = require('./services/sheetMutations');
@@ -231,6 +231,7 @@ app.get('/api/ready', async (req, res) => {
     sheetsSyncAgeSeconds: syncAgeMs === null ? null : Math.round(syncAgeMs / 1000),
     pendingSheetWrites: sheetMutationStats().pending,
     store: postgresEnabled() ? 'postgres' : 'sqlite',
+    sheetsSync: sync.role,
     uptimeSeconds: Math.round(process.uptime()),
   });
 });
@@ -259,6 +260,8 @@ async function start() {
   startUserActivity();
   attachRealtime(server, { allowedOrigins });
   appsScriptSheetSync.start();
+  // PostgreSQL: the local Sheets copies come from the shared copies before the first request.
+  await loadPublishedCopies();
   // The legacy indexed SA cache and standalone stock poller are intentionally
   // disabled. Only the spreadsheets in Admin -> Sheets Config (bulkDataSync) pull data now.
   startBulkDataSync();
