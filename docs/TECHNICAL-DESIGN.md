@@ -978,6 +978,9 @@ Verification is the staging load test (`backend/scripts/load-test.js`): 25 virtu
 
 ## 11. Migration plan: SQLite single host → 3 servers with PostgreSQL
 
+> **Superseded on 30 Nov 2026** by [MIGRATION-POSTGRES.md](MIGRATION-POSTGRES.md), which plans the move per environment
+> (staging, then production) on the servers that now exist. The table below is the original outline.
+
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | **0. Foundations** (week 1) | Code into git + CI; C-1 (HOST); C-7 migration runner; provision the 3 servers and RDS; `npm run db:migrate` | Staging reachable; schema applied. **Code part done 2026-10-30**; provisioning open |

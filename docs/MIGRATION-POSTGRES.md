@@ -1,0 +1,211 @@
+# AASTAR Logs: moving production data from SQLite to ApsaraDB PostgreSQL
+
+**Status:** plan, 30 Nov 2026. It answers the infrastructure review *AASTAR Logs — Production Data Still on SQLite*
+(30 Nov 2026) and replaces the phasing in [TECHNICAL-DESIGN.md](TECHNICAL-DESIGN.md) §11, which was written before
+staging and production existed. The code changes keep their IDs from TECHNICAL-DESIGN.md §4.6 (C-2 … C-9).
+
+| | Staging | Production |
+|---|---|---|
+| Backend | 172.28.92.57, container `astar-erp-backend-staging`, volume `astar-erp-staging-data` | 172.28.80.51 (ECS-DB), container `astar-erp-backend`, volume `astar-erp-production-data` |
+| RDS | `pgm-d9jx9o06qae8gf3h…`, database `astar_erp` (instance shared with other apps) | `pgm-d9jn3khh0b3907w4…`, database `astar_erp` |
+| Accounts | `astar_erp_owner` (migrations), `astar_erp_app` (runtime), `astar_erp_read` | same names |
+| Deploy | `deploy/staging/backend/deploy.sh` (branch `SIT`) | `deploy/production/release.sh be <tag>` |
+
+## 1. The review, checked against the code
+
+The review is right about the risk and the direction. Several details are outdated or missing, and they change the
+plan: the database schema is already in place, most of the SQLite data is a rebuildable copy of Google Sheets, and
+the hard part of running two backend nodes is the background jobs, not the database.
+
+| Review says | Verdict | What the code and servers show |
+|---|---|---|
+| Production reads and writes SQLite in the backend container; `astar_erp` exists but is unused | ✔ Correct | `DB_PATH=/app/data/erp.db`; only `scripts/db-migrate.js` loads `pg` |
+| Backups sit on the same server | ✔ Correct, the most urgent point | `backup.sh` writes to `/opt/astar-erp/backups` on ECS-DB |
+| RDS connection uses `sslmode=disable` | ✔ Correct, kept on purpose | SSL is off on both RDS instances, as for every other app on them (staging's and production's instances are both shared, production's with PCT). Decided 30 Nov 2026: no SSL, same as the other apps; traffic stays on the private network |
+| "Run `migrate.js` (0001–0003) against `astar_erp`" | ✘ Already done | `release.sh be` (production) and `deploy.sh` (staging) apply the migrations on every backend release; production has run them since v1.0.0 (13 Nov) |
+| "28 backend files load `better-sqlite3`" | ~ Roughly | 30 files, but 2 are in `rollback-archive-20260705/` and 3 are one-off scripts. About 25 runtime files, and most of them only read the Sheets copies (phase 2), not the data that exists only here (phase 1) |
+| Copy `erp.db`, `login_security.db`, `user_activity.db` | ✔ Right files, but not all of `erp.db` | `erp.db` also holds `sheet_cache` and legacy tables that are not copied (§2) |
+| "Decide what to do with `DB6.db`, `vessel_links.db`" | Answered | Every file under `data/databases/` (`DB1…DB10.db`) is a copy of a Google Sheets range, rebuilt on each sync; `vessel_links.db` is rebuilt after each sync. `master_matching.db` and `shpt_file.db` (not in the review) are built from those copies. None holds data that exists nowhere else |
+| Freeze writes, run the copy, size the downtime | ~ Simpler than it sounds | Business data is written to Google Sheets, which stay the system of record. Production started fresh on 13 Nov, so the data to copy is small: users, roles, Sheets Config, IP security, ~3 weeks of activity log. The copy takes seconds; the window is a 15–30 minute maintenance stop |
+| Two nodes: advisory lock on `sheetsCache.js` and `userActivity.js` timers; WebSocket path | ~ Incomplete | Seven timers need a single runner, not two (§5); the Sheets write queue is held in memory; the live "who is editing" list in `realtime.js` is per node |
+| "Done = no `.db` written, empty volume" | ✔ As the final goal | It needs phases 1 **and** 2. After phase 1 alone the volume still holds the Sheets copies (rebuildable, but still files) |
+| "Rehearse on staging with a copy of production data" | ✘ Not as written | Production's activity log holds personal data (emails, IP addresses); staging is less protected. Rehearse on staging with staging's own data, and run the copy against production in a dry run inside production (§4, step P1.3) |
+
+What the review does not mention:
+
+- **Google Sheets quota.** Two nodes each running the sync double the Sheets API reads. On 20 Nov three
+  instances sharing one service account already exceeded the ~60 reads per minute limit. One sync runner is a
+  requirement, not an optimisation.
+- **Pending Sheets writes are held in memory** (`services/writeQueue.js`). A crash loses writes that were not yet
+  flushed, with one node or two. An outbox table in PostgreSQL fixes that.
+- **Duplicate side effects on two nodes:** the activity report e-mail would be sent twice, and the AIS feed
+  (`aisStream.js`) would open two subscriptions.
+- **Per-node caches** keyed on SQLite file signatures (C-4): after a sync on node A, node B would keep serving old
+  dashboards.
+- **Rolling frontend deploys** across two FE nodes: for a moment the nodes serve different releases, so a browser
+  can ask one node for a file only the other has. The stale-chunk reload (Nov 2026) hides most of it; deploy both FE
+  nodes together, or keep the previous release's `/assets/` for a day.
+
+## 2. What is in SQLite today
+
+| File (in `/app/data`) | Tables | Exists only here? | In PostgreSQL | Phase |
+|---|---|---|---|---|
+| `erp.db` | `users`, `roles`, `spreadsheet_sources`, `spreadsheet_source_changes`, `app_migrations` | **Yes**: accounts, page access, Sheets Config and its history | `app.*` (0001–0003) | 1: copy |
+| `erp.db` | `sheet_cache` | No: cache of Sheets reads | not needed | 1: rebuilt on start |
+| `erp.db` | `sheets_config`, `users_google_only`, `apps_script_sheet_*` | Legacy / test feature, unused in production | `app.*` exists | 1: copy if not empty, else skip |
+| `login_security.db` | `login_ip_security`, `login_ip_allowlist` | **Yes**: IP blocks, allowlist | `security.*` | 1: copy |
+| `user_activity.db` | `authentication_events`, `page_visit_events`, `user_action_events`, `session_cookie_events`, `failed_login_attempts`, `daily_user_activity`, `activity_time_buckets`, `report_runs`, `periodic_report_runs` | **Yes**: audit trail | `audit.*`, monthly partitions | 1: copy |
+| `databases/DB1…DB10.db` | one table per Sheets range + `_columns`, `_database_meta` | No: rebuilt by every sync | `mirror.*` | 2: rebuilt by sync |
+| `databases/vessel_links.db` | `links`, `parent_nodes`, `child_nodes` | No: rebuilt after each sync | `links.*` | 2: rebuilt |
+| `master_matching.db`, `shpt_file.db` | `matches`, `rows`, `_meta` | No: built from the copies | to add (migration 0004) | 2: rebuilt |
+
+Before planning the window, measure production (BE 172.28.80.51, read-only):
+
+```bash
+docker exec astar-erp-backend node -e "
+const D = require('better-sqlite3');
+for (const f of ['erp.db', 'login_security.db', 'user_activity.db']) {
+  const d = new D('/app/data/' + f, { readonly: true, fileMustExist: true });
+  for (const { name } of d.prepare(\"SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name\").all())
+    console.log(f.padEnd(18), name.padEnd(30), d.prepare('SELECT COUNT(*) AS c FROM \"' + name + '\"').get().c);
+}"
+docker exec astar-erp-backend du -sh /app/data /app/data/databases
+```
+
+## 3. Target
+
+- One PostgreSQL database `astar_erp` per environment holds everything: `app`, `security` and `audit` (copied
+  once) and `mirror` and `links` (rebuilt by the sync). The backend container gets an empty, throw-away volume.
+- Runtime connection: `DATABASE_URL` with `astar_erp_app` (no DDL rights), `sslmode=disable` like the other apps (§4, phase 0).
+  Migrations keep `MIGRATION_DATABASE_URL` with `astar_erp_owner`.
+- One `pg` pool behind one data-access module (`backend/db/pg/`), with repositories per area. The rest of the code
+  stops opening database files.
+- Background jobs run on exactly one node at a time, chosen by a PostgreSQL advisory lock. Every node serves
+  requests.
+- Google Sheets remain the system of record for business data; nothing in this plan changes what is written there.
+
+## 4. Phases
+
+Each phase goes to **staging first** (branch `SIT`, `deploy.sh`), is tested there for at least three working days,
+and then goes to **production** as a release tag (`release.sh be vX.Y.Z`, then `fe`). Staging and production never
+share an RDS database or a service account.
+
+| Phase | Scope | Effort | Staging | Production |
+|---|---|---|---|---|
+| **0. Protect now** | Encrypted off-server backups on the NAS | ½ day | week 49 | week 49 |
+| **1. Data that exists only in SQLite** | C-2, C-6, C-8, C-9 | 6–8 days | week 51 | week 2 (2027), one evening |
+| **2. Sheets copies and links** | C-3, C-4, C-5, migration 0004 | 5–7 days | week 3 | week 4, one evening |
+| **3. Ready for two nodes** | Job leader, write outbox, realtime fan-out | 4–6 days | week 5 + HA tests | joins topology v3 |
+
+Sizes assume one developer. Weeks are ISO weeks (week 49 = 30 Nov–6 Dec 2026). Business freeze dates around year end
+may move phase 1 to production.
+
+### Phase 0. Protect the data now (no code change)
+
+| Step | Where | What |
+|---|---|---|
+| P0.1 | Production BE | `deploy/production/backup-offsite.sh`, run from the 01:30 cron right after `backup.sh`: the newest backup, tar + AES-256 (`openssl enc`, PBKDF2), to `/mnt/synology-apps/AASTAR-LOGS/backups/` on the Synology NAS (the host's existing mount of share `APPs`), 30 days kept. The passphrase is in `/root/.astar-erp-backup.pass` and in the IT password manager. Restore test: decrypt one copy and check the SQLite files (§13 of the production guide) |
+| P0.2 | Staging BE | Optional (staging data is re-creatable): the same script with `DEST` pointing at `APPs/dev/AASTAR-LOGS/backups` |
+| — | RDS | No SSL change: SSL stays off, the same as the other apps on these instances (decided 30 Nov 2026) |
+
+Exit: last night's backup is on the NAS, encrypted, and a decrypted copy opens. **Production done 30 Nov 2026:** encrypted copy on the NAS, restore test passed (integrity `ok` on all three files, 11 users), cron installed, the other apps' NAS mounts unchanged. Before that day production had no backup cron: its only backup was from 20 Nov.
+
+### Phase 1. Accounts, roles, Sheets Config, IP security, activity log → PostgreSQL
+
+**Code (on `SIT`):**
+
+1. `backend/db/pg/` — pool (`DATABASE_URL`, `max` 10, statement timeout 15 s, TLS from the URL), `withTransaction`,
+   and repositories `users`, `roles`, `spreadsheetSources`, `loginSecurity`, `activity`. SQL stays in the
+   repositories.
+2. Move the callers to `async`: `db/database.js` (users, roles, start-up migrations), `services/sessionAuth.js`,
+   `googleAccountAccess.js`, `hubSso.js`, `roles.js`, `spreadsheetSources.js`, `loginSecurity.js`,
+   `userActivity.js`, `routes/auth.js`, `routes/users.js`. The SQLite start-up migrations in `database.js`
+   (navigation renames and the like) become numbered SQL migrations.
+3. C-6: `audit.ensure_month_partitions` once a day; retention by dropping old partitions.
+4. C-9: `/api/ready` checks `SELECT 1` and the pool; `/api/health` stays as it is.
+5. C-8: `backend/scripts/migrate-sqlite-to-postgres.js`
+   - reads the three files read-only; copies only the tables marked "copy" in §2, in one transaction per schema;
+   - keeps ids and timestamps (resets the sequences after);
+   - `--dry-run` copies into a transaction and rolls it back; `--verify` compares row counts and a per-table
+     checksum (ordered key + updated column hash) and exits non-zero on any difference;
+   - refuses to run when the target tables are not empty, unless `--replace`.
+6. Tests: the backend suite runs against `postgres:18` in CI (already in `ci.yml`), plus copy-script tests with a
+   fixture of each SQLite file.
+
+**Staging:**
+
+| Step | What |
+|---|---|
+| S1.1 | `deploy.sh` with the phase-1 code still on SQLite (no `DATABASE_URL`): proves nothing changed |
+| S1.2 | `backup.sh`, then stop the backend, run the copy with `--verify`, set `DATABASE_URL` (app account), start |
+| S1.3 | Test: Hub sign-in, local admin sign-in, user approval, role edit and its effect after re-login, Sheets Config edit and history, IP block and unblock, activity report page; restart the container and repeat sign-in |
+| S1.4 | Rollback drill: remove `DATABASE_URL`, restart on SQLite, confirm it works; then go forward again |
+
+**Production (one evening, announced; 15–30 minutes):**
+
+| Step | What |
+|---|---|
+| P1.1 | Release the phase-1 tag **without** `DATABASE_URL`, a week before: same behaviour on SQLite, code risk separated from data risk |
+| P1.2 | Measure the data (§2) |
+| P1.3 | Dry run in production: `migrate-sqlite-to-postgres.js --dry-run --verify` from the running container against `astar_erp`. Nothing is kept; it proves the real data copies |
+| P1.4 | Window: maintenance notice → `backup.sh` (and its off-server copy) → `dc.sh be stop` → copy with `--verify` → add `DATABASE_URL` to `secrets.production.env` → `dc.sh be up -d --force-recreate` → `/api/ready` 200 |
+| P1.5 | Smoke test: sign in through the Hub, open a page per department, approve a test user, check Admin → Activity shows the copied history |
+| P1.6 | Rollback, any time in the first 7 days: remove `DATABASE_URL`, recreate. Changes made after the cut-over (new users, role edits, activity) are not in SQLite; re-enter them by hand. Owner: IT |
+
+Exit: no reads or writes to `erp.db`, `login_security.db` or `user_activity.db` for 7 days (`ls -l --time-style=full-iso`
+on the volume); then they are archived off-server and deleted from the volume.
+
+### Phase 2. Sheets copies and vessel links → PostgreSQL
+
+1. C-3: the sync writes each range into `mirror.*` staging tables and swaps them in one transaction; it bumps
+   `mirror.database_meta.version`.
+2. C-4: dashboard caches key on that version instead of SQLite file signatures; every node sees the same version.
+3. C-5: `links.*` rebuilt in PostgreSQL after the sync; `master_matching` and `shpt_file` move to a migration 0004.
+4. Compare: for one frozen sheet snapshot, every dashboard endpoint returns the same JSON on SQLite and PostgreSQL
+   (a script that calls both and diffs).
+5. Staging, then production. No data copy: the first sync fills the tables. The window is the first full sync
+   (minutes; measure it on staging). Rollback: start the previous tag; the SQLite copies are rebuilt by its sync.
+
+Exit: the backend starts on an empty volume and is fully working after its first sync. `DB_PATH` and the volume are
+removed from the compose files.
+
+### Phase 3. Ready for two backend nodes (topology v3)
+
+| Item | Today | Change |
+|---|---|---|
+| Sheets sync (`bulkDataSync.js`) | timer on every process | runs on the leader only (advisory lock); followers read `mirror.*` |
+| Sheets cache refresh and persist (`sheetsCache.js`) | two timers | leader only |
+| Sheets write queue (`writeQueue.js`) | in memory, flushed every few seconds | `app.sheet_write_outbox` table; any node inserts, the leader flushes; survives restarts |
+| Activity flush and report (`userActivity.js`) | two timers, e-mail | flush per node (inserts); report on the leader only |
+| AIS feed (`aisStream.js`) | one subscription per process | leader only; positions stored for followers |
+| Apps Script test sync | two timers | leader only, or removed (test feature) |
+| Realtime (`realtime.js`) | sockets and "who is editing" list in memory | data-updated events through PostgreSQL `LISTEN/NOTIFY` or Redis (v3); editing list in Redis with a TTL. No sticky sessions needed |
+| Sessions, SSO | signed JWT cookie checked against `users.auth_version`; SSO state in a sealed cookie | nothing beyond phase 1: no server-side session store |
+
+Leader election: `pg_try_advisory_lock` on a dedicated connection, retried every 15 s; losing the connection ends
+the leadership. Test: kill the leader, the other node takes over within 30 s, no duplicate e-mail, no duplicate
+Sheets write. Then the four HA tests of the Application Team Guideline v3 on staging.
+
+## 5. Decisions needed
+
+| # | Decision | Who | Proposal |
+|---|---|---|---|
+| D1 | Off-server backup target | IT | **Decided 30 Nov:** Synology NAS, `APPs/AASTAR-LOGS/backups`, encrypted |
+| D2 | RDS SSL | IT | **Decided 30 Nov:** off, the same as the other apps |
+| D3 | Production window for phase 1 and 2 | Business (Matthew) | Weekday evening after 19:00, 30 minutes |
+| D4 | Data check after the copy | IT (Jerry) runs `--verify`; Matthew checks users and roles | |
+| D5 | Realtime fan-out on two nodes | Infra | Redis if topology v3 provides it, else PostgreSQL `LISTEN/NOTIFY` |
+| D6 | The four HA tests of Guideline v3 | Infra | Send the test definitions before phase 3 starts |
+
+## 6. Answers to the review's questions
+
+1. **Is a PostgreSQL branch in progress?** No. `SIT` (and `main`) carry phase 0 only: the migration runner and the
+   schema, which every release already applies. Phase 1 starts on `SIT`.
+2. **Target date and freeze.** Production phase 1 in ISO week 2 of 2027, phase 2 in week 4, each a 15–30 minute stop
+   (D3). Business data keeps flowing to Google Sheets; during the stop users cannot open the app.
+3. **Who checks the data.** IT runs the copy with `--verify` (counts and checksums per table); Matthew checks
+   users, roles and Sheets Config in the app (D4).
+4. **Derived files.** `DB*.db`, `vessel_links.db`, `master_matching.db` and `shpt_file.db` are rebuilt from Google
+   Sheets by every sync. They hold nothing that exists nowhere else, and they are not copied.
+5. **Anything outside the app reading the `.db` files?** Nothing in the repository or on the servers we manage
+   besides `backup.sh`. Please confirm no other team's script mounts the volume.
