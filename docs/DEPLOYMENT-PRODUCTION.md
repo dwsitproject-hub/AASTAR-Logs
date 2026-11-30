@@ -315,15 +315,21 @@ Expected: `healthy`; `/api/ready` → `"status":"ready"` within a minute (the fi
 the first minute (if there is one, the key or the sharing in §6 is incomplete — Admin → Sheets Config shows which
 spreadsheet).
 
-**Nightly backup** (§13):
+**Nightly backup, with an encrypted copy on the NAS** (§13). The copy uses the host's existing mount
+`/mnt/synology-apps` (share `APPs`, shared with other apps) and never mounts, remounts or edits `/etc/fstab`:
 
 ```bash
-(crontab -l 2>/dev/null | grep -v 'astar-erp/src/deploy/production/backup.sh'; printf '30 1 * * * /opt/astar-erp/src/deploy/production/backup.sh >> /opt/astar-erp/backups/backup.log 2>&1\n') | crontab -
+mkdir -p /mnt/synology-apps/AASTAR-LOGS/backups
+umask 077; openssl rand -base64 32 > /root/.astar-erp-backup.pass; chmod 600 /root/.astar-erp-backup.pass
+cat /root/.astar-erp-backup.pass          # store it in the IT password manager NOW
+install -m 700 /opt/astar-erp/src/deploy/production/backup-offsite.sh /opt/astar-erp/backup-offsite.sh
+(crontab -l 2>/dev/null | grep -v 'astar-erp/src/deploy/production/backup.sh'; printf '30 1 * * * /opt/astar-erp/src/deploy/production/backup.sh >> /opt/astar-erp/backups/backup.log 2>&1 && /opt/astar-erp/backup-offsite.sh >> /opt/astar-erp/backups/backup.log 2>&1\n') | crontab -
 crontab -l | grep astar-erp
-/opt/astar-erp/src/deploy/production/backup.sh
+/opt/astar-erp/src/deploy/production/backup.sh && /opt/astar-erp/backup-offsite.sh
 ```
 
-Expected: the cron line once, then `backup written to /opt/astar-erp/backups/…: erp.db login_security.db user_activity.db`.
+Expected: the cron line once, `backup written to /opt/astar-erp/backups/…: erp.db login_security.db user_activity.db`,
+then `copied astar-erp-<timestamp>.tar.gz.enc to the NAS`. Without the passphrase the NAS copies cannot be opened.
 
 ## 8. Frontend (FE server 172.28.80.50)
 
@@ -371,12 +377,18 @@ ls -la /etc/nginx/sites-enabled/
 | `server_name.*aastar-logs` | Nothing | The name is already used by another vhost: stop and ask its owner |
 | `default_server` | Only comment lines (`#…`), or lines from other vhosts | — (this vhost never adds one) |
 | `listen 172.28.80.50:80` | Nothing | Another vhost listens on the address itself: add `listen 172.28.80.50:80;` under `listen 80;` in the new file, or nginx never chooses it |
-| `sites-enabled/` | No file sorts after `zz-aastar-logs.conf`, and none is already called that | Name the file so it sorts last; compare an earlier attempt before replacing |
+| `sites-enabled/` | Other apps' vhosts sort **before** `zz-aastar-logs.conf` (one after it, e.g. `zz-commercial-docs…`, is fine), and none is already called that | Rename the file so it is not the first; compare an earlier attempt before replacing |
 
 **Why `sites-enabled/zz-aastar-logs.conf`.** When no vhost declares `default_server` (on this host only comments
 mention it), nginx answers the bare IP address and every unknown name with the **first** server it loaded on that
 port. `conf.d/` is included before `sites-enabled/`, so a file in `conf.d/` could become that first server and take
-over requests meant for another app. Loaded last, it can never be.
+over requests meant for another app. Named `zz-` in `sites-enabled/`, it loads after the other apps' vhosts and can
+never be the first. The `(by-ip)` and `(unknown-host)` lines of `vhost-check.sh` prove it.
+
+`nginx -t` on this host also prints warnings that belong to other apps (on 24 Nov: `protocol options redefined`
+for sustainability.energi-up.com, `conflicting server name` for jettyplanning.energi-up.com, whose
+`.bak-2026-06-22` copy in `sites-enabled/` is loaded too, and overtime-monitoring.kpndomain.com). They are not
+ours and change nothing; only a warning naming `aastar-logs` is a reason to stop.
 
 **2. Record how every site answers now, back up, add the vhost, reload:**
 
@@ -389,7 +401,7 @@ nginx -t && systemctl reload nginx
 
 `vhost-check.sh` records, for every named site plus the bare IP `(by-ip)` and an unknown name `(unknown-host)`,
 the status code, redirect target and page title. `nginx -t` must say `syntax is ok` and `test is successful`,
-**with no** `conflicting server name` warning. If it fails, nothing was reloaded and every site still runs the old
+**with no** `conflicting server name "aastar-logs.kpndomain.com"` warning (other apps' warnings: see above). If it fails, nothing was reloaded and every site still runs the old
 configuration: `rm /etc/nginx/sites-enabled/zz-aastar-logs.conf` and read the error.
 
 **3. Check the new name and every other site:**
@@ -506,7 +518,7 @@ tag. Migrations only add to the schema, so older code works on the newer one.
 
 | What | Where | How |
 |---|---|---|
-| Users, roles, Sheets Config, sign-in security, activity log | Volume `astar-erp-production-data` (SQLite) | `backup.sh` nightly at 01:30 server time → `/opt/astar-erp/backups/<timestamp>/`, newest 30 kept. Ask IT to include `/opt/astar-erp/backups` in the server's own backup |
+| Users, roles, Sheets Config, sign-in security, activity log | Volume `astar-erp-production-data` (SQLite) | `backup.sh` nightly at 01:30 server time → `/opt/astar-erp/backups/<timestamp>/`, newest 30 kept; then `backup-offsite.sh` → encrypted `astar-erp-<timestamp>.tar.gz.enc` on the NAS in `APPs/AASTAR-LOGS/backups`, 30 days kept (in place since 30 Nov 2026) |
 | Sheet data | Google Sheets | The system of record; the mirrors are rebuilt by the sync |
 | RDS schema | ApsaraDB | Automatic backups (§3); holds application data from Phase 1 |
 | Settings and keys | `/opt/astar-erp/.env`, `production.env`, `secrets.production.env`, `service-accounts/`, `fe-build.env` | Copies in the password vault |
@@ -518,6 +530,15 @@ Restore one backup set (the API stops briefly):
 /opt/astar-erp/src/deploy/production/dc.sh be stop
 docker run --rm -v astar-erp-production-data:/data -v /opt/astar-erp/backups/FILL_TIMESTAMP:/restore:ro alpine sh -c 'cp /restore/*.db /data/ && rm -f /data/*.db-wal /data/*.db-shm && chown 1000:1000 /data/*.db'
 /opt/astar-erp/src/deploy/production/dc.sh be start
+```
+
+If ECS-DB itself is lost, take the set from the NAS instead (on the rebuilt server, with the passphrase from the
+password manager in `/root/.astar-erp-backup.pass`), then restore it as above:
+
+```bash
+mkdir -p /opt/astar-erp/backups/FILL_TIMESTAMP && cd /opt/astar-erp/backups/FILL_TIMESTAMP
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/root/.astar-erp-backup.pass \
+  -in /mnt/synology-apps/AASTAR-LOGS/backups/astar-erp-FILL_TIMESTAMP.tar.gz.enc | tar xzf -
 ```
 
 ## 14. Running it day to day
