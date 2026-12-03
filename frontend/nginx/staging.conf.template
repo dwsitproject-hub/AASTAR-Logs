@@ -2,6 +2,17 @@
 # proxies /api and /api/ws to the backend server on the private network.
 # ${BACKEND_URL} is filled in when the container starts (nginx image templates);
 # nginx's own $variables are left alone because they are not environment variables.
+# The backend(s): one server as before, or (HA) the ALB internal listener's Zone A and Zone B
+# addresses, built from BACKEND_SERVERS / BACKEND_URL by backend-upstream.envsh. Idle
+# connections are kept 10 s, shorter than the ALB's 75 s, so a save never goes out on a
+# connection the ALB has just closed. A connect failure moves on to the other address.
+upstream astar_backend {
+  ${BACKEND_UPSTREAM_SERVERS}
+  keepalive 16;
+  keepalive_timeout 10s;
+}
+
+${REAL_IP_FROM_LINES}
 server {
   listen 80;
   server_name _;
@@ -18,13 +29,18 @@ server {
   gzip_types application/json application/javascript text/css image/svg+xml;
 
   location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
+  # Load-balancer check (HA guideline v4): 200 while nginx is up.
+  location = /health { access_log off; default_type text/plain; return 200 "ok\n"; }
 
   location = /site.webmanifest { default_type application/manifest+json; add_header Cache-Control "no-cache"; }
 
   location /assets/ { expires 1y; add_header Cache-Control "public, immutable"; try_files $uri =404; }
 
   location = /api/ws {
-    proxy_pass ${BACKEND_URL};
+    proxy_pass http://astar_backend;
+    proxy_next_upstream error timeout;
+    proxy_next_upstream_tries 2;
+    proxy_connect_timeout 3s;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
@@ -35,7 +51,10 @@ server {
   }
 
   location /api/ {
-    proxy_pass ${BACKEND_URL};
+    proxy_pass http://astar_backend;
+    proxy_next_upstream error timeout;
+    proxy_next_upstream_tries 2;
+    proxy_connect_timeout 3s;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host $host;

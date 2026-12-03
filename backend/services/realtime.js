@@ -10,6 +10,74 @@ let realtimeServer = null;
 let heartbeat = null;
 const editSessions = new Map();
 
+// Several backend nodes (docs/HA-READINESS.md §3 D): users connected to different nodes
+// see each other's open edits. Each node sends its changes through PostgreSQL NOTIFY,
+// keeps the other nodes' sessions with an expiry, and re-announces its own every 30 s,
+// so a node that disappears leaves no stale "editing" marks behind.
+const EDIT_CHANNEL = 'astar_erp_edits';
+const NODE_ID = crypto.randomUUID();
+const REMOTE_EDIT_TTL_MS = 75 * 1000;
+const remoteEditSessions = new Map();
+let sharingEdits = false;
+
+function shareEdit(message) {
+  if (!sharingEdits) return;
+  const payload = JSON.stringify({ node: NODE_ID, message });
+  if (payload.length > 7900) return; // NOTIFY payloads stop at 8000 bytes
+  require('../db/database').getAppDb()
+    .run('SELECT pg_notify(?, ?)', [EDIT_CHANNEL, payload])
+    .catch(error => console.error('Sharing an edit with the other nodes failed:', error.message));
+}
+
+function receiveSharedEdit(payload) {
+  let parsed;
+  try { parsed = JSON.parse(payload); } catch { return; }
+  if (!parsed || parsed.node === NODE_ID || !parsed.message) return;
+  const message = parsed.message;
+  if (message.type === 'edit.updated' && typeof message.sessionId === 'string') {
+    const isNew = !remoteEditSessions.has(message.sessionId);
+    remoteEditSessions.set(message.sessionId, { ...message, node: parsed.node, expiresAt: Date.now() + REMOTE_EDIT_TTL_MS });
+    if (!message.refresh || isNew) {
+      const { refresh, ...visible } = message;
+      broadcastEdit(visible);
+    }
+  } else if (message.type === 'edit.ended' && typeof message.sessionId === 'string') {
+    remoteEditSessions.delete(message.sessionId);
+    broadcastEdit(message);
+  }
+}
+
+function expireRemoteEdits(now = Date.now()) {
+  for (const [sessionId, session] of remoteEditSessions) {
+    if (session.expiresAt > now) continue;
+    remoteEditSessions.delete(sessionId);
+    broadcastEdit({
+      type: 'edit.ended',
+      resource: session.resource,
+      department: session.department,
+      editKey: session.editKey,
+      sessionId: session.sessionId,
+      row: session.row,
+      col: session.col,
+      vslId: session.vslId,
+      sourceTab: session.sourceTab,
+    });
+  }
+}
+
+function reannounceLocalEdits() {
+  for (const session of editSessions.values()) {
+    shareEdit({ type: 'edit.updated', ...publicEditSession(session), refresh: true });
+  }
+}
+
+// Called by server.js when DATABASE_URL is set (the listener connection is the Sheets sync's).
+function shareEditsAcrossNodes(onNotify) {
+  if (sharingEdits) return;
+  sharingEdits = true;
+  onNotify(EDIT_CHANNEL, receiveSharedEdit);
+}
+
 function canReceive(user, event) {
   if (user?.is_admin) return true;
   if (!user) return false;
@@ -77,7 +145,7 @@ function handleEditMessage(socket, message) {
     const existing = editSessions.get(message.sessionId);
     if (!existing || existing.socket !== socket) return;
     editSessions.delete(message.sessionId);
-    broadcastEdit({
+    const ended = {
       type: 'edit.ended',
       resource: existing.resource,
       department: existing.department,
@@ -87,7 +155,9 @@ function handleEditMessage(socket, message) {
       col: existing.col,
       vslId: existing.vslId,
       sourceTab: existing.sourceTab,
-    }, socket);
+    };
+    broadcastEdit(ended, socket);
+    shareEdit(ended);
     return;
   }
 
@@ -105,13 +175,14 @@ function handleEditMessage(socket, message) {
   };
   editSessions.set(edit.sessionId, session);
   broadcastEdit({ type: 'edit.updated', ...publicEditSession(session) }, socket);
+  shareEdit({ type: 'edit.updated', ...publicEditSession(session) });
 }
 
 function removeSocketEdits(socket) {
   for (const [sessionId, session] of editSessions) {
     if (session.socket !== socket) continue;
     editSessions.delete(sessionId);
-    broadcastEdit({
+    const ended = {
       type: 'edit.ended',
       resource: session.resource,
       department: session.department,
@@ -121,17 +192,23 @@ function removeSocketEdits(socket) {
       col: session.col,
       vslId: session.vslId,
       sourceTab: session.sourceTab,
-    }, socket);
+    };
+    broadcastEdit(ended, socket);
+    shareEdit(ended);
   }
 }
 
+// Open edits this user may see: this node's and, with several nodes, the others'.
+function visibleEditSessions(user, now = Date.now()) {
+  const remote = [...remoteEditSessions.values()]
+    .filter(session => session.expiresAt > now)
+    .map(({ node, expiresAt, refresh, ...session }) => session);
+  return [...[...editSessions.values()].map(publicEditSession), ...remote]
+    .filter(session => canReceive(user, session));
+}
+
 function sendEditSnapshot(socket) {
-  send(socket, {
-    type: 'edit.snapshot',
-    sessions: [...editSessions.values()]
-      .filter(session => canReceive(socket.user, session))
-      .map(publicEditSession),
-  });
+  send(socket, { type: 'edit.snapshot', sessions: visibleEditSessions(socket.user) });
 }
 
 function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
@@ -261,6 +338,11 @@ function attachRealtime(server, { allowedOrigins = new Set() } = {}) {
       socket.isAlive = false;
       socket.ping();
     }
+    // Other nodes keep this node's open edits only while it keeps announcing them.
+    if (sharingEdits) {
+      reannounceLocalEdits();
+      expireRemoteEdits();
+    }
   }, 30000);
   heartbeat.unref?.();
 
@@ -293,4 +375,8 @@ function closeRealtime() {
   realtimeServer = null;
 }
 
-module.exports = { attachRealtime, broadcastDataUpdated, closeRealtime };
+module.exports = {
+  attachRealtime, broadcastDataUpdated, closeRealtime, shareEditsAcrossNodes,
+  // For tests.
+  _receiveSharedEdit: receiveSharedEdit, _visibleEditSessions: visibleEditSessions, _expireRemoteEdits: expireRemoteEdits,
+};

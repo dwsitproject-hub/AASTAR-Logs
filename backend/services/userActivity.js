@@ -902,23 +902,25 @@ class UserActivityStore {
     };
   }
 
+  // One statement decides who sends: with several backend nodes only one can win the row
+  // (a stuck 'sending' may be retaken after 30 min, a 'failed' after 15 min, 'sent' never).
   async claimReport(activityDate, recipient, now = new Date()) {
-    const x = this.store();
-    const existing = await x.get('SELECT * FROM report_runs WHERE activity_date = ?', [activityDate]);
-    if (existing?.status === 'sent') return false;
-    if (existing?.status === 'sending' && Date.parse(existing.started_at) > now.getTime() - 30 * 60 * 1000) return false;
-    if (existing?.status === 'failed' && Date.parse(existing.started_at) > now.getTime() - 15 * 60 * 1000) return false;
-    await x.run(`
+    const claimed = await this.store().get(`
       INSERT INTO report_runs (activity_date, recipient, status, started_at, sent_at, error)
       VALUES (?, ?, 'sending', ?, NULL, NULL)
-      ON CONFLICT(activity_date) DO UPDATE SET
+      ON CONFLICT (activity_date) DO UPDATE SET
         recipient = excluded.recipient,
         status = 'sending',
         started_at = excluded.started_at,
         sent_at = NULL,
         error = NULL
-    `, [activityDate, recipient, now.toISOString()]);
-    return true;
+      WHERE (report_runs.status = 'sending' AND report_runs.started_at <= ?)
+         OR (report_runs.status = 'failed' AND report_runs.started_at <= ?)
+      RETURNING activity_date
+    `, [activityDate, recipient, now.toISOString(),
+      new Date(now.getTime() - 30 * 60 * 1000).toISOString(),
+      new Date(now.getTime() - 15 * 60 * 1000).toISOString()]);
+    return Boolean(claimed);
   }
 
   async markReport(activityDate, status, error = null, now = new Date()) {
@@ -930,23 +932,23 @@ class UserActivityStore {
   async claimPeriodicReport(startAt, endAt, recipient, now = new Date()) {
     const windowStart = startAt.toISOString();
     const windowEnd = endAt.toISOString();
-    const x = this.store();
-    const existing = await x.get('SELECT * FROM periodic_report_runs WHERE window_end = ?', [windowEnd]);
-    if (existing?.status === 'sent') return false;
-    if (existing?.status === 'sending' && Date.parse(existing.started_at) > now.getTime() - 30 * 60 * 1000) return false;
-    if (existing?.status === 'failed' && Date.parse(existing.started_at) > now.getTime() - 15 * 60 * 1000) return false;
-    await x.run(`
+    const claimed = await this.store().get(`
       INSERT INTO periodic_report_runs (window_end, window_start, recipient, status, started_at, sent_at, error)
       VALUES (?, ?, ?, 'sending', ?, NULL, NULL)
-      ON CONFLICT(window_end) DO UPDATE SET
+      ON CONFLICT (window_end) DO UPDATE SET
         window_start = excluded.window_start,
         recipient = excluded.recipient,
         status = 'sending',
         started_at = excluded.started_at,
         sent_at = NULL,
         error = NULL
-    `, [windowEnd, windowStart, recipient, now.toISOString()]);
-    return true;
+      WHERE (periodic_report_runs.status = 'sending' AND periodic_report_runs.started_at <= ?)
+         OR (periodic_report_runs.status = 'failed' AND periodic_report_runs.started_at <= ?)
+      RETURNING window_end
+    `, [windowEnd, windowStart, recipient, now.toISOString(),
+      new Date(now.getTime() - 30 * 60 * 1000).toISOString(),
+      new Date(now.getTime() - 15 * 60 * 1000).toISOString()]);
+    return Boolean(claimed);
   }
 
   async markPeriodicReport(endAt, status, error = null, now = new Date()) {

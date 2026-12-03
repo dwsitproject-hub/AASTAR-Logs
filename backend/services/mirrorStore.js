@@ -189,12 +189,39 @@ async function writeSyncState(x, { databases, lastSuccessAt, updatedBy = os.host
 }
 
 async function readSyncState(x) {
-  const row = await x.get('SELECT databases, last_success_at FROM mirror.sync_state WHERE id = 1');
+  const row = await x.get('SELECT databases, last_success_at, write_seq, synced_write_seq FROM mirror.sync_state WHERE id = 1');
   if (!row) return null;
   return {
     databases: JSON.parse(row.databases || '{}'),
     lastSuccessAt: row.last_success_at ? Date.parse(row.last_success_at) : 0,
+    writeSeq: Number(row.write_seq || 0),
+    syncedWriteSeq: Number(row.synced_write_seq || 0),
   };
+}
+
+// ---- Order of Google Sheets writes across nodes (migration 0006, HA-READINESS §3 A, F) ----
+
+const SYNC_CHANNEL = 'astar_erp_sync';
+
+// +1 before a sheet write on any node; returns the new number.
+async function nextWriteSeq(x) {
+  return Number((await x.get('UPDATE mirror.sync_state SET write_seq = write_seq + 1 WHERE id = 1 RETURNING write_seq')).write_seq);
+}
+
+async function readWriteOrder(x) {
+  const row = await x.get('SELECT write_seq, synced_write_seq FROM mirror.sync_state WHERE id = 1');
+  return { writeSeq: Number(row?.write_seq || 0), syncedWriteSeq: Number(row?.synced_write_seq || 0) };
+}
+
+// The syncing node's copies include every write up to `seq` (never moves backwards).
+async function markSynced(x, seq) {
+  await x.run('UPDATE mirror.sync_state SET synced_write_seq = GREATEST(synced_write_seq, ?) WHERE id = 1', [seq]);
+}
+
+// Asks the syncing node to sync now instead of at its next 15 s turn.
+async function requestSync(x) {
+  await x.run('UPDATE mirror.sync_state SET sync_requested_at = now() WHERE id = 1');
+  await x.run(`SELECT pg_notify('${SYNC_CHANNEL}', '')`);
 }
 
 // The sync lock: a session advisory lock on a connection of its own. Whoever holds it is
@@ -205,6 +232,13 @@ class SyncLock {
     this.key = key;
     this.client = null;
     this.held = false;
+    this.listeners = new Map();
+  }
+
+  // PostgreSQL notifications on the same connection (every node keeps one, holder or not).
+  onNotify(channel, handler) {
+    this.listeners.set(channel, handler);
+    if (this.client) this.client.query(`LISTEN ${channel}`).catch(() => {});
   }
 
   async tryAcquire() {
@@ -214,8 +248,15 @@ class SyncLock {
         const client = new Client(this.clientConfig);
         client.on('error', () => this.lose());
         client.on('end', () => this.lose());
+        client.on('notification', message => {
+          const handler = this.listeners.get(message.channel);
+          if (handler) {
+            try { handler(message.payload); } catch (error) { console.error(`Notification ${message.channel} failed:`, error.message); }
+          }
+        });
         await client.connect();
         this.client = client;
+        for (const channel of this.listeners.keys()) await client.query(`LISTEN ${channel}`);
       }
       const row = (await this.client.query('SELECT pg_try_advisory_lock($1) AS held', [this.key])).rows[0];
       this.held = Boolean(row?.held);
@@ -239,12 +280,17 @@ class SyncLock {
 }
 
 module.exports = {
+  SYNC_CHANNEL,
   SYNC_LOCK_KEY,
   SyncLock,
   fitIdentifier,
   loadDatabase,
+  markSynced,
+  nextWriteSeq,
   publishDatabase,
   readSyncState,
+  readWriteOrder,
+  requestSync,
   snapshotVersions,
   writeSyncState,
 };

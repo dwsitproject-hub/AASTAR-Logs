@@ -22,6 +22,8 @@ COPY nginx/ /tmp/nginx/
 RUN if [ "$NGINX_CONFIG" = "staging" ] || [ "$NGINX_CONFIG" = "production" ]; then \
       mkdir -p /etc/nginx/templates \
       && cp "/tmp/nginx/$NGINX_CONFIG.conf.template" /etc/nginx/templates/default.conf.template \
+      && cp /tmp/nginx/backend-upstream.envsh /docker-entrypoint.d/05-backend-upstream.envsh \
+      && chmod +x /docker-entrypoint.d/05-backend-upstream.envsh \
       && rm -f /etc/nginx/conf.d/default.conf; \
     else \
       cp /tmp/nginx/default.conf /etc/nginx/conf.d/default.conf; \

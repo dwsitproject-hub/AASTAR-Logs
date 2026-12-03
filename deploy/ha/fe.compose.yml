@@ -1,0 +1,39 @@
+# HA frontend (docs/HA-READINESS.md): one zone's FE server. The same image runs on the
+# Zone A and Zone B FE servers; the ALB sends users to both.
+#
+#   deploy/ha/dc.sh fe up -d
+#
+# BACKEND_SERVERS lists where /api and /api/ws go: the ALB internal listener's Zone A and
+# Zone B addresses (production), or the two backend containers directly (staging two-node
+# test, Zone B pilot before the ALB). A connection failure moves on to the next one.
+name: ${ASTAR_PROJECT:-astar-erp-ha}
+
+services:
+  frontend:
+    image: astar-erp-frontend:${ASTAR_IMAGE_TAG:-production}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      BACKEND_SERVERS: ${ASTAR_BACKEND_SERVERS:?set ASTAR_BACKEND_SERVERS (host:port,host:port)}
+      TRUSTED_PROXY_CIDR: ${ASTAR_SUBNET:?set ASTAR_SUBNET to the /24 from the Infra register}
+      TRUSTED_HOST_IP: ${ASTAR_FE_HOST_IP:?set ASTAR_FE_HOST_IP (this server's private address)}
+      # Behind the ALB its address ranges report the visitor (empty before onboarding).
+      EXTRA_TRUSTED_PROXIES: ${ASTAR_ALB_RANGES:-}
+    ports:
+      - "${ASTAR_WEB_BIND:?set ASTAR_WEB_BIND (this server's private address:port)}:80"
+    networks: [astar]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+networks:
+  astar:
+    name: ${ASTAR_NETWORK:-astar-erp-ha_net}
+    ipam:
+      config:
+        - subnet: ${ASTAR_SUBNET:?set ASTAR_SUBNET to the /24 from the Infra register}

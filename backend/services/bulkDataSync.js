@@ -32,13 +32,25 @@ const loadedVersions = new Map();
 let syncLock = null;
 let ticking = false;
 let lastLeaderRun = 0;
+// The sheet writes (any node) that this node's local copies already include.
+let appliedWriteSeq = 0;
+let syncRequested = false;
+let initialLoadDone = false;
 
 function appStore() {
   return require('../db/database').getAppDb();
 }
 
 function getSyncLock() {
-  if (!syncLock) syncLock = new mirrorStore.SyncLock(poolConfig());
+  if (!syncLock) {
+    syncLock = new mirrorStore.SyncLock(poolConfig());
+    // A write on another node asks for a sync now; only the syncing node acts on it.
+    syncLock.onNotify(mirrorStore.SYNC_CHANNEL, () => {
+      if (!syncLock?.held) return;
+      syncRequested = true;
+      tick();
+    });
+  }
   return syncLock;
 }
 
@@ -72,6 +84,9 @@ function afterDatabasesChanged(changedDatabases, source) {
 // Loads every copy whose published version this node does not have yet.
 async function followPublishedCopies() {
   const x = appStore();
+  // The state first: the copies loaded below are at least as new as the writes it names,
+  // because the syncing node publishes before it marks them synced.
+  const state = await mirrorStore.readSyncState(x);
   const versions = await mirrorStore.snapshotVersions(x);
   const changed = [];
   for (const [name, version] of versions) {
@@ -82,10 +97,10 @@ async function followPublishedCopies() {
     lastHashes.delete(name);
     changed.push(name);
   }
-  const state = await mirrorStore.readSyncState(x);
   if (state) {
     for (const [name, value] of Object.entries(state.databases)) databaseSyncState.set(name, value);
     if (state.lastSuccessAt) syncStatus.lastSuccessAt = state.lastSuccessAt;
+    appliedWriteSeq = Math.max(appliedWriteSeq, state.syncedWriteSeq);
   }
   if (changed.length) afterDatabasesChanged(changed, 'shared-copy');
   return changed;
@@ -571,6 +586,8 @@ async function refreshBulkDatabases() {
 
     const fetched = new Map();
     const failures = [];
+    // Every sheet write numbered up to here is in what Google returns below.
+    const writeSeqAtStart = postgresEnabled() ? (await mirrorStore.readWriteOrder(appStore())).writeSeq : 0;
     for (const group of groups.values()) {
       const auth = authFor(group.email);
       const sheets = google.sheets({ version: 'v4', auth });
@@ -642,7 +659,14 @@ async function refreshBulkDatabases() {
       }
     }
 
-    if (postgresEnabled()) await publishCopies(results);
+    if (postgresEnabled()) {
+      await publishCopies(results);
+      // Only a complete sync proves the copies include those writes.
+      if (!failures.length && !results.some(result => result.publishError)) {
+        await mirrorStore.markSynced(appStore(), writeSeqAtStart);
+        appliedWriteSeq = Math.max(appliedWriteSeq, writeSeqAtStart);
+      }
+    }
 
     const unavailableLinkSources = results.filter(result => VESSEL_LINK_DATABASES.has(result.name) && result.unavailable);
     const changedDatabases = results
@@ -1209,11 +1233,16 @@ async function runSync() {
 // PostgreSQL: every few seconds, the syncing node syncs (at the sync interval) and the
 // others load what it published. A node that loses the lock carries on as a follower.
 async function tick() {
-  if (ticking) return;
+  if (ticking) {
+    // Asked again while busy: one more round right after this one.
+    if (syncRequested) setTimeout(tick, 100).unref?.();
+    return;
+  }
   ticking = true;
   try {
     if (await getSyncLock().tryAcquire()) {
-      if (Date.now() - lastLeaderRun >= BULK_SYNC_INTERVAL_MS) {
+      if (syncRequested || Date.now() - lastLeaderRun >= BULK_SYNC_INTERVAL_MS) {
+        syncRequested = false;
         lastLeaderRun = Date.now();
         await runSync();
       }
@@ -1234,10 +1263,64 @@ async function loadPublishedCopies() {
   try {
     const loaded = await followPublishedCopies();
     if (loaded.length) console.log(`Loaded ${loaded.length} shared copies from PostgreSQL`);
+    initialLoadDone = true;
     return loaded;
   } catch (err) {
     console.error('Loading the shared copies failed:', err.message);
     return [];
+  }
+}
+
+// For /health/ready: with PostgreSQL, a node serves only after it has loaded the shared copies.
+function copiesReady() {
+  return !postgresEnabled() || initialLoadDone;
+}
+
+function sheetBusyError(message) {
+  return Object.assign(new Error(message), { statusCode: 409, code: 'SHEET_BUSY' });
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Before a sheet write (inside the cross-node write lock, services/sheetMutations.js): this
+// node's copies must include every write made so far on any node, because the write picks
+// rows and IDs from them. If they do not, the syncing node syncs now and this waits for
+// the new copies. Without PostgreSQL there is one node and nothing to wait for.
+async function ensureFreshForWrite({ maxWaitMs = Number(process.env.SHEET_FRESH_MAX_WAIT_MS) || 20000 } = {}) {
+  if (!postgresEnabled()) return { waited: false };
+  const x = appStore();
+  const { writeSeq } = await mirrorStore.readWriteOrder(x);
+  if (writeSeq <= appliedWriteSeq) return { waited: false };
+  const started = Date.now();
+  if (await isSyncingNode()) {
+    syncRequested = true;
+    await tick();
+  } else {
+    await mirrorStore.requestSync(x);
+  }
+  while (Date.now() - started < maxWaitMs) {
+    await followPublishedCopies();
+    if (appliedWriteSeq >= writeSeq) return { waited: true, ms: Date.now() - started };
+    await sleep(300);
+  }
+  throw sheetBusyError('The sheet copy is being refreshed after a change made on another server. Please try again in a moment.');
+}
+
+// Numbers a sheet write (before it runs) and, after it, asks for an immediate sync so every
+// node sees it within seconds.
+async function noteSheetWrite() {
+  if (!postgresEnabled()) return null;
+  return mirrorStore.nextWriteSeq(appStore());
+}
+
+async function announceSheetWrite() {
+  if (!postgresEnabled()) return;
+  const x = appStore();
+  if (syncLock?.held) {
+    syncRequested = true;
+    tick();
+  } else {
+    await mirrorStore.requestSync(x);
   }
 }
 
@@ -1324,6 +1407,12 @@ module.exports = {
   stopBulkDataSync,
   loadPublishedCopies,
   followPublishedCopies,
+  ensureFreshForWrite,
+  copiesReady,
+  // Notifications for other modules (the realtime edit list) on the same listener connection.
+  onSharedNotify: (channel, handler) => getSyncLock().onNotify(channel, handler),
+  noteSheetWrite,
+  announceSheetWrite,
   bulkSyncStatus,
   databaseSyncStates,
   forgetDatabaseSyncState,

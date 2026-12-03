@@ -1,0 +1,62 @@
+# HA backend (docs/HA-READINESS.md): one zone's BE server, two containers. Used for the
+# staging two-node test, the Zone B pilot and, after cut-over, both zones in production.
+#
+#   deploy/ha/dc.sh be up -d        (reads the settings in $ASTAR_RUN_DIR, default /opt/astar-erp-ha)
+#
+# Differences from deploy/production/be.compose.yml, each from the HA guideline v4:
+#   - two containers, no fixed container names (R2); every node must run with DATABASE_URL
+#     (REQUIRE_DATABASE_URL=1): accounts, roles, Sheets Config and the Sheets copies are shared
+#     through PostgreSQL, and only one node at a time reads Google (the sync lock);
+#   - no data volume: each container rebuilds its local Sheets copies from PostgreSQL at
+#     start-up, so a node starts from image + env alone (R9);
+#   - no extra_hosts: dwshub.kpndomain.com through internal DNS (R8) - check it resolves
+#     inside a container first (deploy/ha/README.md);
+#   - TRUST_PROXY_HOPS=2: the visitor's address arrives through the FE nginx and the ALB (R1);
+#   - health check on /health/ready, 30 s to stop gracefully.
+name: ${ASTAR_PROJECT:-astar-erp-ha}
+
+x-backend: &backend
+  image: astar-erp-backend:${ASTAR_IMAGE_TAG:-production}
+  restart: unless-stopped
+  stop_grace_period: 30s
+  env_file:
+    - ./production.env
+    - path: ./secrets.production.env
+      required: false
+  environment:
+    NODE_ENV: production
+    PORT: 3001
+    HOST: 0.0.0.0
+    TRUST_PROXY_HOPS: ${ASTAR_TRUST_PROXY_HOPS:-2}
+    GRACEFUL_STOP_MS: 25000
+    REQUIRE_DATABASE_URL: "1"
+  volumes:
+    - ./service-accounts:/app/service-accounts:ro
+  networks: [astar]
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  backend-1:
+    <<: *backend
+    ports:
+      - "${ASTAR_API_BIND_1:?set ASTAR_API_BIND_1 (this server's private address and port)}:3001"
+  backend-2:
+    <<: *backend
+    ports:
+      - "${ASTAR_API_BIND_2:?set ASTAR_API_BIND_2 (this server's private address and a second port)}:3001"
+
+networks:
+  astar:
+    name: ${ASTAR_NETWORK:-astar-erp-ha_net}
+    ipam:
+      config:
+        # From Infra's register: outside 172.16.0.0/12 and the office ranges (HA guideline v4, R8).
+        - subnet: ${ASTAR_SUBNET:?set ASTAR_SUBNET to the /24 from the Infra register}

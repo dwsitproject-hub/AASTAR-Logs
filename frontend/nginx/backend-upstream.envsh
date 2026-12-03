@@ -1,0 +1,31 @@
+#!/bin/sh
+# Sourced by the nginx image before it fills in the templates (/docker-entrypoint.d/*.envsh).
+# Builds two values the staging and production templates use:
+#
+#   BACKEND_UPSTREAM_SERVERS  "server host:port ...;" lines for the backend upstream.
+#     BACKEND_SERVERS = space- or comma-separated host:port list (HA: the ALB internal
+#     listener's Zone A and Zone B addresses, docs/HA-READINESS.md). Without it, the one
+#     server in BACKEND_URL, exactly as before.
+#   REAL_IP_FROM_LINES        "set_real_ip_from ...;" lines: who may report the visitor's
+#     address in X-Forwarded-For. TRUSTED_PROXY_CIDR and TRUSTED_HOST_IP as before, plus
+#     EXTRA_TRUSTED_PROXIES (HA: the ALB's ranges 172.28.80.0/20 172.28.96.0/20).
+
+servers="${BACKEND_SERVERS:-}"
+if [ -z "$servers" ]; then
+  servers="$(printf '%s' "${BACKEND_URL:-}" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')"
+fi
+BACKEND_UPSTREAM_SERVERS=""
+for server in $(printf '%s' "$servers" | tr ',' ' '); do
+  BACKEND_UPSTREAM_SERVERS="${BACKEND_UPSTREAM_SERVERS}server ${server} max_fails=1 fail_timeout=10s; "
+done
+if [ -z "$BACKEND_UPSTREAM_SERVERS" ]; then
+  echo "backend-upstream: set BACKEND_SERVERS or BACKEND_URL" >&2
+  exit 1
+fi
+export BACKEND_UPSTREAM_SERVERS
+
+REAL_IP_FROM_LINES=""
+for source in ${TRUSTED_PROXY_CIDR:-} ${TRUSTED_HOST_IP:-} $(printf '%s' "${EXTRA_TRUSTED_PROXIES:-}" | tr ',' ' '); do
+  REAL_IP_FROM_LINES="${REAL_IP_FROM_LINES}set_real_ip_from ${source}; "
+done
+export REAL_IP_FROM_LINES

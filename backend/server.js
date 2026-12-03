@@ -17,9 +17,9 @@ const rolesRoutes = require('./routes/roles');
 const { initSpreadsheetSources } = require('./services/spreadsheetSources');
 const vesselSlotsRoutes = require('./routes/vesselSlots');
 const appsScriptTestRoutes = require('./routes/appsScriptTest');
-const { bulkSyncStatus, loadPublishedCopies, startBulkDataSync, stopBulkDataSync } = require('./services/bulkDataSync');
+const { bulkSyncStatus, copiesReady, loadPublishedCopies, onSharedNotify, startBulkDataSync, stopBulkDataSync } = require('./services/bulkDataSync');
 const { preloadDashboards } = require('./services/dashboardPreload');
-const { attachRealtime, closeRealtime } = require('./services/realtime');
+const { attachRealtime, closeRealtime, shareEditsAcrossNodes } = require('./services/realtime');
 const { sheetMutationStats } = require('./services/sheetMutations');
 const { credentialAuditMetadata, recordAuthenticationEvent, startUserActivity, stopUserActivity } = require('./services/userActivity');
 const { getLoginSecurityStore, securityStatusForRequest } = require('./services/loginSecurity');
@@ -210,6 +210,27 @@ app.use('/api/test/apps-script-sheet', appsScriptTestRoutes);
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
 
+// Load-balancer checks (HA guideline v4): live = the process answers; ready = it can serve
+// (the data store answers and, with PostgreSQL, the shared Sheets copies are loaded). Google
+// freshness is deliberately NOT part of it: a slow Google must not take every node out.
+// /api/ready keeps the fuller picture for monitoring.
+app.get('/health/live', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ status: 'live' });
+});
+app.get('/health/ready', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  let database = true;
+  try {
+    await getAppDb().get('SELECT 1 AS ok');
+  } catch {
+    database = false;
+  }
+  const copies = copiesReady();
+  const ready = database && copies && !shuttingDown;
+  res.status(ready ? 200 : 503).json({ status: ready ? 'ready' : 'not-ready', database, copies, stopping: shuttingDown });
+});
+
 // Readiness for the load balancer / monitoring: the user DB answers and the
 // Google Sheets mirror is not stale. No data or configuration details are exposed.
 const READY_MAX_SYNC_AGE_MS = Number(process.env.READY_MAX_SYNC_AGE_MS || 5 * 60 * 1000);
@@ -253,12 +274,19 @@ app.use((error, req, res, _next) => {
 // Accounts, roles, Sheets Config, IP security and the activity log live in the app store:
 // PostgreSQL when DATABASE_URL is set (migration phase 1), otherwise the SQLite files.
 async function start() {
+  // HA compose files set this: several backend nodes on SQLite would each keep their own
+  // accounts and roles.
+  if (process.env.REQUIRE_DATABASE_URL === '1' && !postgresEnabled()) {
+    throw new Error('DATABASE_URL is required here (REQUIRE_DATABASE_URL=1): several backend nodes must share PostgreSQL');
+  }
   await initDb();
   // Spreadsheet IDs and accounts come from Admin -> Sheets Config; apply them before the first sync.
   await initSpreadsheetSources(getAppDb());
   getLoginSecurityStore();
   startUserActivity();
   attachRealtime(server, { allowedOrigins });
+  // Several backend nodes: the "who is editing" list is shared through PostgreSQL.
+  if (postgresEnabled()) shareEditsAcrossNodes(onSharedNotify);
   appsScriptSheetSync.start();
   // PostgreSQL: the local Sheets copies come from the shared copies before the first request.
   await loadPublishedCopies();
@@ -291,7 +319,9 @@ function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`${signal} received, shutting down`);
-  setTimeout(() => process.exit(1), 10 * 1000).unref();
+  // In-flight requests get up to GRACEFUL_STOP_MS (HA guideline: ~25 s); the container's
+  // stop_grace_period must be longer.
+  setTimeout(() => process.exit(1), Math.max(1000, Number(process.env.GRACEFUL_STOP_MS) || 25000)).unref();
   stopBulkDataSync();
   closeRealtime();
   server.close(async () => {
