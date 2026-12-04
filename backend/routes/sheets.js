@@ -80,6 +80,7 @@ function serialized(handler) {
         return;
       }
       if (err?.code === 'SHEET_BUSY') return res.status(409).json({ code: err.code, error: err.message });
+      if (err?.code === 'SHEETS_READ_ONLY') return res.status(403).json({ code: err.code, error: err.message });
       sendInternalError(res, 500, 'Sheet change failed', err);
     }
   };

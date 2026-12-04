@@ -316,6 +316,8 @@ const DATA_DATABASES = [
   },
 ];
 
-const BULK_SYNC_INTERVAL_MS = 15 * 1000;
+// BULK_SYNC_INTERVAL_MS from env, never below 15 s (the Zone B pilot uses a longer one so it
+// adds little to the shared Google Sheets quota).
+const BULK_SYNC_INTERVAL_MS = Math.max(15 * 1000, Number(process.env.BULK_SYNC_INTERVAL_MS) || 15 * 1000);
 
 module.exports = { sheetId, sheetsCopiesOnly, serviceAccount, sourceWrites, SPREADSHEETS, SHEET_WRITES, DATA_DATABASES, DERIVED_DATABASES, VESSEL_LINK_CONFIG, BULK_SYNC_INTERVAL_MS };

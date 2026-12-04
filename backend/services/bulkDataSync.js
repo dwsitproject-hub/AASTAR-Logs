@@ -246,6 +246,8 @@ function isMeaningfulContractRow(row, matchIdIndex, vslIndex) {
 // ID and their visible legacy VSL cell is cleared.
 async function repairContractMatchIds(fetched) {
   const results = [];
+  // Read-only (Zone B pilot reading production's sheets): never write IDs back.
+  if (require('./sheetsReadOnly').sheetsReadOnly()) return results;
   for (const definition of DATA_DATABASES) {
     const sourceIndex = definition.sources.findIndex(source => source.matchIdColumn);
     if (sourceIndex < 0) continue;

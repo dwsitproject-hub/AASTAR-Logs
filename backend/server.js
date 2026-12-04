@@ -1,5 +1,7 @@
 process.umask(0o077);
 require('dotenv').config();
+// Read-only Google Sheets (Zone B pilot): installed before anything creates a Sheets client.
+require('./services/sheetsReadOnly').installSheetsReadOnlyGuard();
 const express = require('express');
 const http = require('node:http');
 const cors = require('cors');
