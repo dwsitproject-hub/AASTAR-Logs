@@ -12,6 +12,16 @@ test('local dev sign-in is off by default and can never be enabled in production
   assert.equal(localDevLoginEmail({ LOCAL_DEV_LOGIN_EMAIL: ' Dev.Admin@Example.com ', NODE_ENV: 'development' }), 'dev.admin@example.com');
   assert.throws(() => localDevLoginEmail({ LOCAL_DEV_LOGIN_EMAIL: 'dev.admin@example.com', NODE_ENV: 'production' }), /NODE_ENV=production/);
   assert.throws(() => localDevLoginEmail({ LOCAL_DEV_LOGIN_EMAIL: 'not-an-email' }), /email address/);
+  // The isolated HA pilot: only with the exact phrase, and never on a production address.
+  const pilot = { LOCAL_DEV_LOGIN_EMAIL: 'tester@example.com', NODE_ENV: 'production', FRONTEND_URL: 'http://172.28.96.50:3150' };
+  assert.throws(() => localDevLoginEmail({ ...pilot, LOCAL_DEV_LOGIN_PILOT: 'yes' }), /NODE_ENV=production/);
+  assert.equal(localDevLoginEmail({ ...pilot, LOCAL_DEV_LOGIN_PILOT: 'isolated-pilot-not-production' }), 'tester@example.com');
+  for (const production of ['http://aastar-logs.kpndomain.com', 'http://172.28.80.50:3150', '']) {
+    assert.throws(
+      () => localDevLoginEmail({ ...pilot, FRONTEND_URL: production, LOCAL_DEV_LOGIN_PILOT: 'isolated-pilot-not-production' }),
+      /production address/,
+    );
+  }
 });
 
 test('seed:admin creates one approved administrator and the dev sign-in issues its session', async t => {
